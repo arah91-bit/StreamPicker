@@ -459,7 +459,7 @@ class ActiveStreamDetailsTests(unittest.TestCase):
         stat()-ing the cache file twice by hand."""
         e = proxy._Entry("sigS", "/tmp/sigS", [], {"lbl": "X"}, None, 1000,
                          "fast", "tt1")
-        e.avail, e.consumers, e.last = 500, 0, time.time()
+        e.avail, e.waiting, e.last = 500, 1, time.time()
         proxy._entries["sigS"] = e
         proxy._fill_marks.clear()
 

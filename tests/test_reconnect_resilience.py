@@ -264,3 +264,126 @@ class NearHeadTests(_EntryCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FileResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def request(self, session, send, range_header=None, method="GET"):
+        request = MagicMock(method=method)
+        request.headers = {"range": range_header} if range_header else {}
+        with patch.object(proxy, "_lookup", return_value=session), \
+             patch.object(proxy, "_send", new=send), \
+             patch.object(proxy, "PROXY_BUFFER", False), \
+             patch.object(proxy, "_persist"), \
+             patch.object(proxy, "_schedule_prefetch"), \
+             patch.object(proxy.telemetry, "record_play"), _quick_backoff():
+            response = await proxy.serve("fixture", request)
+            body = await _drain(response.body_iterator) if hasattr(
+                response, "body_iterator") else response.body
+        return response, body
+
+    async def test_capped_response_ends_at_advertised_byte(self):
+        cand = _cand(key="chosen")
+        session = {"cands": [cand], "sel": "chosen", "total": TOTAL}
+        send = AsyncMock(side_effect=[_Resp(10, end=29), _Resp(30, end=99)])
+        response, body = await self.request(session, send, "bytes=10-99")
+        self.assertEqual(f"bytes 10-29/{TOTAL}", response.headers["content-range"])
+        self.assertEqual(DATA[10:30], body)
+        send.assert_awaited_once()
+
+    async def test_short_open_returns_exact_range(self):
+        cand = _cand(key="chosen")
+        async def send(_candidate, header):
+            match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
+            start, end = match.groups()
+            return _Resp(int(start), end=min(int(end), TOTAL - 1) if end else None)
+        response, body = await self.request({"cands": [cand]}, send, "bytes=0-1")
+        self.assertEqual(206, response.status_code)
+        self.assertEqual(f"bytes 0-1/{TOTAL}", response.headers["content-range"])
+        self.assertEqual(DATA[:2], body)
+
+    async def test_head_describes_pinned_candidate(self):
+        first, selected = _cand(key="first"), _cand(key="chosen")
+        async def send(candidate, _header):
+            response = _Resp(0, end=0)
+            total = 1234 if candidate is selected else 4567
+            response.headers["content-range"] = f"bytes 0-0/{total}"
+            return response
+
+        response, body = await self.request(
+            {"cands": [first, selected], "sel": "chosen"}, send, method="HEAD")
+        self.assertEqual("1234", response.headers["content-length"])
+        self.assertEqual(b"", body)
+
+    async def test_retry_updates_file_length_with_selected_release(self):
+        first, selected = _cand(key="first"), _cand(key="chosen")
+        first["u"] = "https://unavailable.example/movie"
+        session = {"cands": [first, selected], "sel": "first", "total": TOTAL + 1}
+
+        async def send(candidate, header):
+            if candidate is first:
+                raise httpx.ConnectError("unavailable")
+            if header == f"bytes={TOTAL - 10}-":
+                return _Resp(TOTAL - 10)
+            return _Resp(0)
+
+        response, body = await self.request(session, send, "bytes=0-")
+        self.assertEqual(206, response.status_code)
+        self.assertEqual(DATA, body)
+        response, body = await self.request(session, send, f"bytes={TOTAL - 10}-")
+        self.assertEqual(206, response.status_code)
+        self.assertEqual(DATA[-10:], body)
+
+
+class ForegroundReadTests(_EntryCase):
+    async def test_pending_seek_releases_idle_origin_then_fill_resumes(self):
+        idle = self.entry()
+        idle.consumers = 0
+        read_started = asyncio.Event()
+        let_idle_chunk_finish = asyncio.Event()
+        seek_opening = asyncio.Event()
+        allow_seek = asyncio.Event()
+        released = asyncio.Event()
+
+        class IdleOrigin(_Resp):
+            async def aiter_raw(self):
+                read_started.set()
+                await let_idle_chunk_finish.wait()
+                yield DATA[:4096]
+                raise AssertionError("idle origin was read again during a pending seek")
+
+            async def aclose(self):
+                released.set()
+
+        idle_origin = IdleOrigin(0)
+        seeker = _cand(u="https://seek.example/movie", key="movie", cid="url:seek")
+        session = {"cands": [seeker], "sel": "movie"}
+        req = MagicMock(headers={"range": "bytes=131072-135167"})
+
+        async def send(cand, header):
+            if cand is seeker:
+                seek_opening.set()
+                await allow_seek.wait()
+                return _Resp(131072, end=135167)
+            self.assertEqual("bytes=4096-", header)
+            return _Resp(4096)
+
+        with patch.object(proxy, "_send", side_effect=send):
+            async with asyncio.TaskGroup() as group:
+                producer = group.create_task(proxy._produce(
+                    idle, "idle", idle_origin, idle_origin.aiter_raw(), []))
+                await asyncio.wait_for(read_started.wait(), 2)
+                seek = group.create_task(proxy._serve_direct(
+                    session, [seeker], req, "seek", source=seeker, expected_total=TOTAL))
+                await asyncio.wait_for(seek_opening.wait(), 2)
+                let_idle_chunk_finish.set()
+                await asyncio.wait_for(released.wait(), 2)
+                self.assertEqual(4096, idle.avail)
+                allow_seek.set()
+                response = await asyncio.wait_for(seek, 2)
+                self.assertEqual(DATA[131072:135168], await _drain(response.body_iterator))
+                await asyncio.wait_for(producer, 2)
+
+        self.assertTrue(idle.complete)
+        with open(idle.path, "rb") as cached:
+            self.assertEqual(DATA, cached.read())
+        proxy.reputation.cooldown.assert_not_called()

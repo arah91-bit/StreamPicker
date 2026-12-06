@@ -120,9 +120,11 @@ class FillStateTests(_Case):
     def test_stalled_only_with_a_reader_waiting_near_the_edge(self):
         e = self.entry(avail=100, head=90, consumers=1,
                        grew_at=time.monotonic() - 30)
+        e.waiting = 1
         self.assertEqual("stalled", self.state())
         e.head = 0
         e.avail = 500 * 1024 * 1024          # paused by backpressure, not stuck
+        e.waiting = 0
         self.assertEqual("filling", self.state())
 
 
