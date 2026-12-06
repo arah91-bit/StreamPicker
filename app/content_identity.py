@@ -172,6 +172,7 @@ class IdentityProfile:
     region_tags: frozenset[str] = frozenset()
     metadata_conflict: bool = False
     runtime_seconds: float | None = None
+    premiere_month: str | None = None
 
     def __post_init__(self) -> None:
         media = (self.media or "").strip().lower()

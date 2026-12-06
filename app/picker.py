@@ -52,7 +52,7 @@ import httpx
 from app import (acquire, anime, candidate_health, content_identity,
                  decode_health, display_caps, library, meta, private_trackers,
                  probe, reputation, source_health, sources, tbcache, telemetry,
-                 usenet as nzb_lane, vprobe)
+                 usenet as nzb_lane, vprobe, picture_quality, pack_member)
 
 logger = logging.getLogger("stream-picker")
 
@@ -397,6 +397,13 @@ def _resolution(s: dict) -> int:
         if rx.search(text):
             return res
     return 480
+
+
+# Match release tags without treating a title containing the word VHS as a rip.
+_VHS_CAPTURE = re.compile(
+    r"(?<![a-z0-9])(?:s[-_. ]?)?vhs[-_. ]?(?:rip|capture|transfer)(?![a-z0-9])",
+    re.I,
+)
 
 
 def _source_rank(s: dict) -> int:
@@ -818,6 +825,8 @@ def _apply_probe_quality(s: dict, r, runtime: float) -> None:
     bandwidth/resolution/codecs (turns a labels-only "4K" into the 720p its
     own playlist admits to), and the real codecs ffprobe'd from the probe's
     bytes for direct files (feeds the learned decode-compatibility demotion)."""
+    if getattr(r, "interlaced_sample", False):
+        s["_interlaced_sample"] = True
     bps = getattr(r, "media_bps", 0)
     height = getattr(r, "media_height", 0)
     codecs = (getattr(r, "media_codecs", "") or "").lower()
@@ -897,6 +906,31 @@ SLOW_VBR_N = int(os.environ.get("SLOW_VIDEO_PROBE_N", "4"))
 VBR_MIN_BUDGET = float(os.environ.get("SLOW_VIDEO_PROBE_MIN_BUDGET", "6"))
 
 
+def _picture_order(items, stream):
+    if probe.SCAN_WANTED.get():
+        leaders = items[:16]
+        picture_quality.reorder(leaders, stream, lambda a, b: (
+            _quality_key(a)[:5] == _quality_key(b)[:5]))
+        items[:len(leaders)] = leaders
+
+
+async def _inspect_pictures(verified, budget):
+    if not probe.SCAN_WANTED.get() or budget < 1:
+        return
+    targets = {}
+    for s, _ in sorted(verified, key=_verified_key, reverse=True):
+        if s.get("url") and _identity_leader(s):
+            targets.setdefault(picture_quality.encode_key(s), s)
+        if len(targets) == 4:
+            break
+    try:
+        await asyncio.wait_for(asyncio.gather(
+            *(picture_quality.inspect(s) for s in targets.values()),
+            return_exceptions=True), min(8, budget))
+    except asyncio.TimeoutError:
+        pass
+
+
 async def _refine_video_bitrate(verified: list[tuple[dict, probe.ProbeResult]],
                                 runtime: float, budget: float) -> None:
     """Measure the true video bitrate of the top few verified candidates (those
@@ -951,7 +985,7 @@ _TRANSPORT_OK_KEY = "_transport_ok"
 _INTERNAL_KEYS = ("_effres", "_vbitrate", "_vheight", "_vcodec", "_vcodec_real",
                   _TRANSPORT_OK_KEY,
                   "_acodecs", "_audio_langs", "_subs", "_transfer", "_runtime",
-                  "_content_kind", "_qbps",
+                  "_content_kind", "_interlaced_sample", "_qbps",
                   "_speed", "_ttfb", "_prior_success",
                   _VERIFIED_STATE_KEY, _NOTICE_STATE_KEY,
                   _IDENTITY_STATE_KEY, _IDENTITY_RANK_KEY,
@@ -1038,6 +1072,7 @@ _RELEASEISH_RE = re.compile(
 
 def _set_identity_profile(profile: content_identity.IdentityProfile | None) -> None:
     """Install one immutable request identity for all child/background tasks."""
+    probe.SCAN_WANTED.set(picture_quality.in_scope(profile))
     _identity_profile_ctx.set(profile)
     _identity_logged_ctx.set(set())
 
@@ -1206,8 +1241,9 @@ def _assess_stream_identity(
             # ``compatible``/``unknown`` from the trusted Usenet validator are
             # lower fallbacks.  The common parser may still promote compatible
             # exact-title evidence after a measured runtime match.
+            qualified = pack_member.qualified(profile, filename, label, s.get("_source_pack_title"))
             result = _identity_from_text(
-                profile, filename, label, measured_runtime_seconds)
+                profile, qualified or filename, qualified or label, measured_runtime_seconds)
             nzb_state = (s.get("_nzb_identity_confidence")
                          if source == sources.NZB and sources.trusted_nzb(s)
                          else None)
@@ -1583,8 +1619,9 @@ def _quality_key(s: dict):
     identity_rank = s.get(_IDENTITY_RANK_KEY)
     if identity_rank is None:
         identity_rank = 5 if _identity_profile_ctx.get() is None else 1
+    tape_free = not (s.get("_interlaced_sample") or _VHS_CAPTURE.search(_stream_text(s)))
     return (_identity_leader_flag(s), _audio_ok(s), _decode_ok(s), clean,
-            _display_ok(s), _detail(s, qbps), res, _source_rank(s),
+            _display_ok(s), tape_free, _detail(s, qbps), res, _source_rank(s),
             _cf_score(s), identity_rank, _size_bytes(s) or 0)
 
 
@@ -1617,10 +1654,10 @@ def _probe_key(s: dict) -> tuple:
     letting an old success outrank a materially better encode or count as proof
     that the candidate's current URL still plays.
     """
-    leader, audio, decode, clean, display, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
         size = _quality_key(s)
     prior = int(s.get("_prior_success") or candidate_health.prior_success(s))
-    return (leader, audio, decode, clean, display, _qbps_bucket(detail), prior,
+    return (leader, audio, decode, clean, display, tape_free, _qbps_bucket(detail), prior,
             detail, res, srank, cf, identity, size)
 
 
@@ -1648,10 +1685,10 @@ def _delivery_key(qkey: tuple, ttfb: float, speed: float, soft: int = 0):
     only then fall to throughput, so 'when quality is similar, pick the
     faster-streaming one'. Exact detail and size are last, purely deterministic
     tie-breaks."""
-    leader, audio, decode, clean, display, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
         size = qkey
     good_start = 1 if ttfb <= GOOD_TTFB else 0
-    return (leader, audio, decode, clean, display, good_start,
+    return (leader, audio, decode, clean, display, tape_free, good_start,
             _qbps_bucket(detail), res, soft, srank, cf, identity, speed, detail,
             size)
 
@@ -1669,12 +1706,12 @@ def _verified_key(vr: tuple):
 def _verified_quality_key(vr: tuple):
     """Best-all-around slow order: hard quality first, delivery inside a band."""
     s, r = vr
-    leader, audio, decode, clean, display, detail, res, srank, cf, identity, \
+    leader, audio, decode, clean, display, tape_free, detail, res, srank, cf, identity, \
         size = _quality_key(s)
     ttfb = 0.0 if r is None else r.ttfb
     speed = LIBRARY_SPEED if r is None else r.speed_bps
     good_start = 1 if ttfb <= GOOD_TTFB else 0
-    return (leader, audio, decode, clean, display, _qbps_bucket(detail), res,
+    return (leader, audio, decode, clean, display, tape_free, _qbps_bucket(detail), res,
             _soft_subs(s), good_start, speed, srank, cf, identity, detail, size)
 
 
@@ -1830,6 +1867,14 @@ async def _set_anime_expectation(
     _anime_ctx.set(expectation)
 
 
+class _EstimatedRuntime(float):
+    """Seconds usable for bitrate estimates but without evidence for rejecting clips."""
+
+
+def _probe_runtime(runtime: float) -> float | None:
+    return None if isinstance(runtime, _EstimatedRuntime) else runtime
+
+
 async def _runtime_seconds(media: str, media_id: str) -> float:
     """Exact OMDb movie/episode runtime, then Cinemeta, then strict fallback.
 
@@ -1842,7 +1887,7 @@ async def _runtime_seconds(media: str, media_id: str) -> float:
     hit = _runtime_cache.get(key)
     if hit and time.monotonic() - hit[0] < CACHE_TTL:
         return hit[1]
-    fallback = 6600.0 if media == "movie" else 2400.0
+    fallback = _EstimatedRuntime(6600 if media == "movie" else 2400)
     exact = await meta.expected_runtime(media, media_id)
     if exact:
         seconds = float(exact)
@@ -1855,6 +1900,8 @@ async def _runtime_seconds(media: str, media_id: str) -> float:
         )
         m = re.search(r"(\d+)", (r.json().get("meta") or {}).get("runtime") or "")
         seconds = int(m.group(1)) * 60 if m else fallback
+        if media == "series":
+            seconds = _EstimatedRuntime(seconds)  # Cinemeta describes the whole series.
     except Exception:
         seconds = fallback
     _runtime_cache[key] = (time.monotonic(), seconds)
@@ -1932,6 +1979,7 @@ def _assemble(verified: list[tuple[dict, probe.ProbeResult | None]],
     identity_fallbacks = [s for s, _ in verified if not _identity_leader(s)]
     verified = [(s, r) for s, r in verified if _identity_leader(s)]
     verified = sorted(verified, key=key, reverse=True)
+    _picture_order(verified, lambda pair: pair[0])
     vset = [v for v, _ in verified]
     vurls = {s.get("url") for s in vset}
     streams = [_mark(s, i + 1, r) for i, (s, r) in enumerate(verified)]
@@ -2175,7 +2223,7 @@ async def _revalidate_stale(key: str, media: str, media_id: str,
     passed = await probe.probe_race(
         candidates, _need_bps_fn(runtime), ttfb,
         want=1, concurrency=len(candidates),
-        deadline=time.monotonic() + ttfb, expect_secs=runtime,
+        deadline=time.monotonic() + ttfb, expect_secs=_probe_runtime(runtime),
         deep_check_of=(lambda s: _size_bytes(s)
                        if slow and _is_direct_nzb(s) else None),
         outcomes=outcomes)
@@ -2230,7 +2278,7 @@ async def _cached_pick(key: str, media: str, media_id: str, profile: dict,
     passed = await probe.probe_race(
         [top], _need_bps_fn(runtime),
         min(SLOW_TTFB_MAX, 20) if slow else CACHE_REVERIFY_TTFB,
-        want=1, concurrency=1, deadline=deadline, expect_secs=runtime,
+        want=1, concurrency=1, deadline=deadline, expect_secs=_probe_runtime(runtime),
         deep_check_of=(lambda s: _size_bytes(s)
                        if slow and _is_direct_nzb(s) else None))
     if not passed:
@@ -2262,6 +2310,7 @@ def _prepend_library(lib: list[dict], streams: list[dict]) -> list[dict]:
     ranked = [s for s in online if _is_ranked(s)]
     tail = [s for s in online if not _is_ranked(s)]
     lead = sorted(lib_marked + ranked, key=_marked_key, reverse=True)
+    _picture_order(lead, lambda s: s)
     lead = [_renumber(s, i + 1) for i, s in enumerate(lead)]
     return lead + tail
 
@@ -2278,6 +2327,7 @@ def _prepend_probed(verified: list[tuple[dict, probe.ProbeResult]],
     lead += [s for s in existing if _is_ranked(s)]
     tail = [s for s in existing if not _is_ranked(s)]
     lead.sort(key=_marked_key, reverse=True)
+    _picture_order(lead, lambda s: s)
     return [_renumber(s, i + 1) for i, s in enumerate(lead)] + tail
 
 
@@ -2501,6 +2551,7 @@ async def _finish_in_background(cache_key: str, media: str, media_id: str,
             # Off-clock, so measure true video bitrate of the leaders too: the
             # cached answer a retry gets should be compression-honest, not
             # label-trusting (matters most for size-less free-addon streams).
+            await _inspect_pictures(verified, left())
             await _refine_video_bitrate(probed, runtime, min(45, left()))
             if probed:
                 _publish_fast_verified(cache_key, probed)
@@ -2760,6 +2811,7 @@ async def _race_fast(media: str, media_id: str, profile: dict, runtime: float,
             # result lands sooner and starts the grace timer. Stable, so quality
             # order is preserved within each class; reverts once verified.
             probe_pool = sorted(pool, key=_probe_key, reverse=True)
+            _picture_order(probe_pool, lambda s: s)
             if FAST_SPEED_FIRST and first_verified_at is None:
                 probe_pool = sorted(probe_pool, key=_is_direct_nzb)
             for diverse_only in (True, False):
@@ -2801,7 +2853,7 @@ async def _race_fast(media: str, media_id: str, profile: dict, runtime: float,
                                    else PROBE_TTFB_MAX)
                     task = asyncio.create_task(probe.probe_race(
                         [stream], need_bps, ttfb_budget, want=1,
-                        concurrency=1, deadline=deadline, expect_secs=runtime,
+                        concurrency=1, deadline=deadline, expect_secs=_probe_runtime(runtime),
                         outcomes=outcomes))
                     running_probes[task] = (stream, outcomes)
                 if len(running_probes) >= PROBE_BATCH:
@@ -2929,7 +2981,7 @@ async def _pick_fast(media: str, media_id: str,
                 checked = await probe.probe_race(
                     lib, _need_bps_fn(runtime), min(PROBE_TTFB_MAX, budget),
                     want=len(lib), concurrency=min(len(lib), PROBE_BATCH),
-                    deadline=time.monotonic() + budget, expect_secs=runtime)
+                    deadline=time.monotonic() + budget, expect_secs=_probe_runtime(runtime))
                 checked = [(stream, result) for stream, result in checked
                            if _apply_probe_evidence(stream, result, runtime)]
                 streams = _prepend_probed(checked, streams)
@@ -2991,7 +3043,7 @@ async def _pick_online(media: str, media_id: str,
             runtime_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await runtime_task
-        runtime = 6600.0 if media == "movie" else 2400.0
+        runtime = _EstimatedRuntime(6600 if media == "movie" else 2400)
     need_bps = _need_bps_fn(runtime)
 
     # ── fast race: every online source fires; return on the first sufficient
@@ -3213,7 +3265,7 @@ async def _probe_bounded(ok: list[dict], runtime: float, ttfb_max: float,
         cands, _need_bps_fn(runtime), ttfb_max,
         want=len(cands),               # collect all that pass, no early bail
         concurrency=SLOW_CONCURRENCY, deadline=hard_deadline,
-        expect_secs=runtime,
+        expect_secs=_probe_runtime(runtime),
         deep_check_of=lambda s: (_size_bytes(s) if _is_direct_nzb(s) else None),
         settle_after=success_grace,
         settle_when=settle_when if success_grace is not None else None)
@@ -3274,6 +3326,7 @@ async def _finish_slow(cache_key: str, media: str, media_id: str,
         verified = await _probe_bounded(
             finish_slice, runtime, SLOW_FINISH_TTFB_MAX, len(finish_slice),
             finish_deadline)
+        await _inspect_pictures(fast_verified + verified, left())
         await _refine_video_bitrate(verified, runtime, min(45, left()))
         all_verified = _combine_verified(
             _as_verified(private_complete), fast_verified, verified)
@@ -3461,7 +3514,7 @@ async def _pick_best(media: str, media_id: str,
                     lib, _need_bps_fn(runtime), CACHE_REVERIFY_TTFB,
                     want=len(lib), concurrency=min(len(lib), PROBE_BATCH),
                     deadline=time.monotonic() + CACHE_REVERIFY_TTFB,
-                    expect_secs=runtime)
+                    expect_secs=_probe_runtime(runtime))
                 checked = [(stream, result) for stream, result in checked
                            if _apply_probe_evidence(stream, result, runtime)]
                 if checked:
@@ -3545,7 +3598,7 @@ async def _pick_best(media: str, media_id: str,
     verified = await _probe_bounded(
         probe_slice,
         runtime, min(SLOW_TTFB_MAX, max(left(), 5)),
-        len(probe_slice), resp_deadline - 3,
+        len(probe_slice), resp_deadline - (8 if probe.SCAN_WANTED.get() else 3),
         success_grace=SLOW_VERIFIED_GRACE)
     distinct = len({_release_ident(s) or s.get("url") for s in ok})
     logger.info(f"{cache_key}: merged fast {len(fast)} / stremthru {len(stremthru)} /"
@@ -3569,6 +3622,7 @@ async def _pick_best(media: str, media_id: str,
     # true *video* bitrate (ignoring audio-track bloat) and re-rank on it, so the
     # genuine best quality bubbles up rather than a fat-but-audio-heavy or a
     # starved fake-4K encode. Bounded to a handful so it stays within budget.
+    await _inspect_pictures(fast_verified + verified, left())
     await _refine_video_bitrate(verified, runtime, left())
     # Publish only finalized quality/audio evidence; copied pre-refinement
     # streams can otherwise overwrite a correct later slow-cache order.

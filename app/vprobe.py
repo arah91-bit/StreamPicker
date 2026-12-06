@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 
@@ -294,3 +295,32 @@ async def codecs_of(target: str | bytes,
 async def shutdown() -> None:
     """Uniform lifecycle hook; children are reaped per operation."""
     return None
+
+_FFMPEG = shutil.which("ffmpeg")
+_SCAN_SLOTS = asyncio.Semaphore(2)
+
+
+async def interlaced_sample(head: bytes) -> bool:
+    """Flag sustained field patterns in decoded frames from the existing probe."""
+    if not _FFMPEG or not head or _SCAN_SLOTS.locked():
+        return False
+    async with _SCAN_SLOTS:
+        proc = await asyncio.create_subprocess_exec(
+            _FFMPEG, "-hide_banner", "-nostats", "-threads", "1",
+            "-protocol_whitelist", "pipe", "-i", "pipe:0", "-map", "0:v:0",
+            "-filter_threads", "1", "-vf", "idet=intl_thres=1.6", "-frames:v", "48",
+            "-an", "-f", "null", "-",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            _, log = await asyncio.wait_for(proc.communicate(head), timeout=2)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            await _terminate(proc)
+    counts = re.findall(rb"Single frame detection:.*?TFF:\s*(\d+) BFF:\s*(\d+) Progressive:\s*(\d+) Undetermined:\s*(\d+)", log)
+    if not counts:
+        return False
+    top, bottom, progressive, unknown = map(int, counts[-1])
+    total = top + bottom + progressive + unknown
+    return total >= 24 and max(top, bottom) >= 0.85 * total

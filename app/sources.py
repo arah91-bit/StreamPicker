@@ -26,7 +26,7 @@ import time
 
 import httpx
 
-from app import easynews, prowlarr, telemetry, usenet
+from app import pack_member, easynews, prowlarr, telemetry, usenet
 
 logger = logging.getLogger("stream-picker")
 
@@ -317,6 +317,10 @@ async def _run(key: tuple, base: str, media: str, media_id: str,
         item["_source_key"] = source
         normalized.append(item)
     streams = normalized
+    if source == FAST and media == "series" and streams:
+        token = dict(prowlarr._stores()).get("torbox")
+        if token:
+            await pack_member.enrich(_client, streams, base, token)
     # Cache + outcome update are atomic (no await between) so a concurrent
     # joiner sees either the running task or the terminal snapshot, never a gap.
     finished = time.monotonic()

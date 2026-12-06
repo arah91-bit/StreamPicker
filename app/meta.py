@@ -607,11 +607,22 @@ async def identity_profile(media: str, media_id: str
             runtime = (getattr(omdb_result, "runtime_seconds", None)
                        if media == "movie" or season is None
                        else getattr(episode_result, "runtime_seconds", None))
+            premiere_month = None
+            if TMDB_KEY and tmdb_year == 2006:
+                # _title_details has already populated the shared /find cache.
+                try:
+                    row = await _find_row(media, base) or {}
+                except Exception:
+                    row = {}  # Optional month must never prevent identity matching.
+                released = _parse(row.get("release_date") or row.get("first_air_date"))
+                if released:
+                    premiere_month = released.isoformat()[:7]
             profile = content_identity.IdentityProfile(
                 media=media, imdb_id=base, aliases=aliases, years=years,
                 season=season, episode=episode,
                 region_tags=_region_tags(countries),
-                metadata_conflict=conflict, runtime_seconds=runtime)
+                metadata_conflict=conflict, runtime_seconds=runtime,
+                premiere_month=premiere_month)
             _identity_cache[key] = (time.monotonic(), profile)
             if len(_identity_cache) > 2000:
                 _identity_cache.pop(next(iter(_identity_cache)))

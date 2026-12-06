@@ -147,6 +147,7 @@ class ProbeResult:
     transfer: str = ""
     media_secs: float = 0.0  # measured duration (playlist sum / container), 0 = unknown
     content_kind: str = ""   # "file" or "hls" after content sniffing
+    interlaced_sample: bool = False
     encrypted: bool = False  # HLS playlist declares encrypted media segments
     # Subtitle-track languages read from the container's track table. None =
     # the table was never read (no sniff, or an MP4 whose index sits at EOF);
@@ -320,6 +321,7 @@ _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.I)
 # Set by the picker for a title whose original language is not English: only
 # then does "does this file carry switchable subtitles?" change the ranking,
 # so only then is an MP4's end-of-file index worth a second range read.
+SCAN_WANTED = ContextVar("probe_scan_wanted", default=False)
 TRACKS_WANTED: ContextVar[bool] = ContextVar("probe_tracks_wanted", default=False)
 # An MP4 index is a few MB (3.4 MB for a 45-minute 4K episode). Anything past
 # this after the media data is not an index we should be downloading.
@@ -492,6 +494,11 @@ async def probe(url: str, need_bps: float | None, ttfb_max: float,
             if info.secs:
                 r.media_secs = info.secs
         except Exception:
+            pass
+    if r.ok and r.head and SCAN_WANTED.get():
+        try:
+            r.interlaced_sample = await vprobe.interlaced_sample(r.head)
+        except OSError:
             pass
     r.head = b""            # transient sniff buffer — never leaves this module
     if r.ok and expect_secs:

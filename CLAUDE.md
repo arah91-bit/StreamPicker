@@ -565,3 +565,17 @@ fails:
 docker run --rm -v "$PWD":/srv -w /srv --entrypoint python \
   docker-stream-picker -m tools.gen_env_reference
 ```
+
+## Agent skills
+
+### Issue tracker
+
+For GitHub issue operations, read [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md) and target `arah91-bit/StreamPicker`.
+
+### Triage labels
+
+Before applying a triage role, read [docs/agents/triage-labels.md](docs/agents/triage-labels.md) for its GitHub label.
+
+### Domain docs
+
+Before exploring domain concepts or decisions, read [docs/agents/domain.md](docs/agents/domain.md) for the single-context layout.

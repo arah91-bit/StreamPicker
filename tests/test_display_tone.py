@@ -93,10 +93,18 @@ class KeyShapeTests(unittest.TestCase):
     """_quality_key is unpacked by name in three other functions; a new element
     that isn't threaded through all of them silently reorders results."""
 
+    def test_tape_capture_loses_even_at_higher_bitrate(self):
+        dvd = {"title": "Dragon Tales S01E11 DVDRip", "_qbps": 2_000_000}
+        tape = {"title": "Dragon Tales S01E11 VHSRip", "_qbps": 8_000_000}
+        self.assertGreater(picker._probe_key(dvd), picker._probe_key(tape))
+        self.assertGreater(picker._verified_quality_key((dvd, None)),
+                           picker._verified_quality_key((tape, None)))
+        self.assertGreater(picker._marked_key(dvd), picker._marked_key(tape))
+
     def test_every_consumer_unpacks_the_same_width(self):
         s = {"title": "Movie 2025 1080p BluRay x264", "url": "https://e/a"}
         key = picker._quality_key(s)
-        self.assertEqual(11, len(key))
+        self.assertEqual(12, len(key))
         # Each of these unpacks _quality_key positionally; a mismatch raises.
         picker._probe_key(s)
         picker._delivery_key(key, 0.5, 5_000_000)
