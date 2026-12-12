@@ -55,6 +55,8 @@ _IDENTITY_MAX_ROWS = 100_000
 _PRUNE_EVERY = 2000                # inserts between retention passes
 _PRUNE_CHUNK = 5000                # rows deleted per pass, at most
 _write_lock = threading.Lock()
+_pending: asyncio.Queue | None = None
+_write_task: asyncio.Task | None = None
 _conn: sqlite3.Connection | None = None
 _inserts = 0
 # The kinds a dashboard ever reads: everything but identity diagnostics.
@@ -359,6 +361,29 @@ def _prune(conn: sqlite3.Connection) -> None:
 def _append(rec: dict) -> None:
     if not ENABLED:
         return
+    # SQLite can wait seconds for a lock or checkpoint. The playback loop
+    # never waits behind it. Bound the backlog if the disk stays unavailable.
+    if _pending is not None and _write_task is not None and not _write_task.done():
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is _write_task.get_loop():
+            try:
+                _pending.put_nowait(rec)
+            except asyncio.QueueFull:
+                logger.debug("telemetry backlog full, dropping event")
+            return
+    # CLI tools and worker threads have no playback loop to protect.
+    _write_record(rec)
+
+
+async def _drain_writes(pending: asyncio.Queue) -> None:
+    while (record := await pending.get()) is not None:
+        await asyncio.to_thread(_write_record, record)
+
+
+def _write_record(rec: dict) -> None:
     global _inserts
     try:
         line = json.dumps(rec, separators=(",", ":"))
@@ -434,14 +459,21 @@ _migration: asyncio.Task | None = None
 
 
 async def startup() -> None:
-    """Start the one-time JSONL import in a worker thread, off the loop."""
-    global _migration
+    """Start the ordered writer and the one-time legacy import off-loop."""
+    global _migration, _pending, _write_task
+    if ENABLED and (_write_task is None or _write_task.done()):
+        _pending = asyncio.Queue(maxsize=4096)
+        _write_task = asyncio.create_task(_drain_writes(_pending))
     if _migration is None and ENABLED and os.path.exists(_LEGACY_PATH):
         _migration = asyncio.create_task(asyncio.to_thread(migrate_legacy))
 
 
 async def shutdown() -> None:
-    global _conn
+    global _conn, _pending, _write_task
+    if _pending is not None and _write_task is not None and not _write_task.done():
+        await _pending.put(None)
+        await _write_task
+    _pending = _write_task = None
     if _migration is not None and not _migration.done():
         try:
             await asyncio.wait_for(asyncio.shield(_migration), 30)

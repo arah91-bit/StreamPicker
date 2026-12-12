@@ -47,6 +47,16 @@ class _Case(unittest.TestCase):
 
 
 class StandbyRankingTests(_Case):
+    def test_stall_prefers_a_lighter_copy_with_measured_headroom(self):
+        playing = dict(_c("playing"), need=6_000_000)
+        heavy = dict(_c("heavy"), need=7_000_000, speed=9_000_000)
+        slow = dict(_c("slow"), need=2_000_000, speed=1_000_000)
+        lighter = dict(_c("lighter"), need=3_000_000, speed=8_000_000)
+        self.session([playing, heavy, slow, lighter])
+        rows = proxy.standby("tok")["standby"]
+        self.assertEqual("1080p lighter", rows[0]["name"])
+        self.assertEqual("1080p slow", rows[-1]["name"])
+
     def test_low_seek_cost_first_then_rank_never_the_playing_file(self):
         playing = _c("playing")
         twin = _c("twin", cid=playing["cid"])           # spliced server-side

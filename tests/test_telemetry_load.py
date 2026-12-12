@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -48,6 +49,30 @@ class _StoreCase(unittest.IsolatedAsyncioTestCase):
 
 
 class StoreTests(_StoreCase):
+    async def test_busy_writer_does_not_block_playback_and_drains_on_shutdown(self):
+        real_writer = telemetry._writer
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        playback = threading.Event()
+        progressed = []
+
+        def busy_writer():
+            loop.call_soon_threadsafe(started.set)
+            progressed.append(playback.wait(1))
+            return real_writer()
+
+        with patch.object(telemetry, "_writer", busy_writer):
+            await telemetry.startup()
+            try:
+                self.write({"kind": "play", "n": 1}, {"kind": "buffer", "n": 2})
+                await asyncio.wait_for(started.wait(), 2)
+                playback.set()
+            finally:
+                await telemetry.shutdown()
+
+        self.assertTrue(all(progressed))
+        self.assertEqual([1, 2], [r["n"] for r in telemetry.load()])
+
     def test_kinds_are_answered_by_the_index_not_by_parsing(self):
         self.write({"kind": "probe", "ok": True},
                    {"kind": "private_tracker", "event": "added"},

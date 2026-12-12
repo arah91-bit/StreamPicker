@@ -10,6 +10,11 @@ in a couple of seconds) and a **best-quality** picker (waits for everything and
 ranks harder) — plus an optional on-disk read-ahead buffer that smooths over
 flaky sources mid-playback.
 
+**During playback**, the proxy serves cached bytes first and reserves HLS
+capacity for the player. With buffering enabled, long reads after a seek or
+restart can queue up to 64 MiB per reader to cover brief interruptions.
+A sustained slowdown can still exhaust the buffer.
+
 Everything is configured from a browser dashboard, so deploying is: set one
 secret, start the container, open the dashboard, plug in your services.
 

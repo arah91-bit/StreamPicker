@@ -36,13 +36,14 @@ import secrets
 import shutil
 import time
 from collections import Counter, deque
+from contextlib import aclosing
 from urllib.parse import urlsplit
 
 import httpx
 from starlette.responses import Response, StreamingResponse
 
 from app import (cfsolver, content_identity, decode_health, display_caps,
-                 hlsproxy, reputation, telemetry, usenet_health, vprobe)
+                 hlsproxy, probe, reputation, telemetry, usenet_health, vprobe)
 
 logger = logging.getLogger("stream-picker")
 
@@ -148,6 +149,9 @@ _STARVE_LOG_SECS = 2.0
 # second can hold one of Easynews' two connections. Long enough for a cold
 # nzbdav seek (an interpolation search measured ~7.7 s to first byte).
 _SIDE_READ_SECS = 20.0
+# A speculative upgrade must cost much less than the player's remaining
+# buffer. A failed attempt leaves the original response open at the same byte.
+_UPGRADE_BUDGET = 1.0
 _STARVE_EVENTS_MAX = 30             # per stream; the play record keeps the totals
 # Transport-stream containers (.ts / .m2ts Blu-ray BDAV) are valid video, but
 # some players — including the household's Nuvio player — can't demux them and
@@ -508,6 +512,7 @@ def _cand(s: dict) -> dict:
         content_id = "url:" + url_key + (":auto" if auto else "")
     return {"u": s["url"], "key": url_key, "cid": content_id,
             "need": (s.get("_qbps") or 0) / 8,   # bytes/s the file needs
+            "speed": s.get("_speed") or 0,      # measured bytes/s at probe time
             "rt": float(s.get("_runtime") or 0),  # title runtime, seconds
             "src": ident["src"], "dbr": ident["debrid"], "grp": ident["grp"],
             "res": ident["res"], "size": ident["size"],
@@ -713,6 +718,18 @@ def _selected_candidate(entry: dict, cands: list[dict]) -> dict | None:
     return None
 
 
+def _opening_candidates(session: dict, cands: list[dict]) -> list[dict]:
+    """Keep a prior selection first and skip this viewer's failed starts.
+    A disconnect alone must never permanently lock out the only copy."""
+    failures = session.get("_playfail", {})
+    eligible = [c for c in cands if not failures.get(_cache_id(c), {}).get("rejected")]
+    eligible = eligible or cands
+    pinned = _selected_candidate(session, cands)
+    if pinned is not None and pinned in eligible:
+        return [pinned] + [c for c in eligible if c is not pinned]
+    return eligible
+
+
 def _content_range(resp) -> tuple[int, int, int | None] | None:
     m = _CONTENT_RANGE_RE.fullmatch((resp.headers.get("content-range") or "").strip())
     if not m:
@@ -820,6 +837,13 @@ async def _next_chunk(it, cand: dict | None) -> bytes:
         raise _SourceStalled(f"no bytes for {limit:.0f}s") from None
 
 
+async def _open_range(cand: dict, header: str | None):
+    """Apply the same silence bound while waiting for HTTP headers as for
+    the next body chunk. Keep the normal client timeout for Usenet."""
+    async with asyncio.timeout(_stall_limit(cand)):
+        return await _send(cand, header)
+
+
 class _WaitLog:
     """Times a stream spends waiting on its source while the player wants
     bytes. Long waits become `starve` buffer events (capped per stream); the
@@ -828,6 +852,13 @@ class _WaitLog:
     def __init__(self, *, picker: str, media_id: str, mode: str):
         self.picker, self.media_id, self.mode = picker, media_id, mode
         self.count, self.total, self.worst = 0, 0.0, 0.0
+
+    async def open(self, cand, header, offset, total):
+        started = time.monotonic()
+        try:
+            return await _open_range(cand, header)
+        finally:
+            self.note(time.monotonic() - started, cand=cand, offset=offset, total=total)
 
     def note(self, waited: float, *, cand: dict | None, offset: int,
              total: int | None = None, avail: int | None = None,
@@ -885,14 +916,16 @@ async def _head(entry: dict) -> Response:
     # A live buffer entry has already chosen, and knows the real length.
     cache_id = entry.get("bufcid") or entry.get("bufsig")
     e = _entries.get(cache_id) if cache_id else None
-    if e is not None and not e.failed and e.total is not None:
+    if (e is not None and not e.failed and e.total is not None
+            and not e.playfail.get("rejected")
+            and not entry.get("_playfail", {}).get(e.sig, {}).get("rejected")):
         return Response(status_code=200, headers={
             "Accept-Ranges": "bytes",
             "Content-Type": e.content_type or "application/octet-stream",
             "Content-Length": str(e.total)})
     # Otherwise probe — but through the same filter _select_start uses, so the
     # candidate we describe is the candidate it would pick.
-    available = [c for c in entry["cands"]
+    available = [c for c in _opening_candidates(entry, entry["cands"])
                  if not reputation.blocked(c.get("sig") or "")
                  and not _candidate_rejected(c)]
     if available and not all(reputation.cooled(c.get("sig") or "")
@@ -900,6 +933,8 @@ async def _head(entry: dict) -> Response:
         available = [c for c in available
                      if not reputation.cooled(c.get("sig") or "")]
     selected = _selected_candidate(entry, entry["cands"])
+    if selected not in available:
+        selected = None
     for c in ([selected] if selected is not None else available):
         try:
             # Headers only, so bounded like a first byte: a HEAD that waited
@@ -937,6 +972,9 @@ async def _select_start(cands: list[dict], range_header: str | None,
     waiting, so a candidate that failed here has not failed anyone; the
     viewer's own open judges it again if it comes to that."""
     eval_full = end is None or (end - offset) >= EVAL_BYTES
+    # HTTP chunk boundaries say nothing about container header size. Collect
+    # the entire bounded sniff sample even on a two-byte player probe.
+    sample_bytes = EVAL_BYTES if eval_full else min(2048, end - offset + 1)
     # Skip releases in short-term cooldown (one just delivered badly) so 'hit
     # play again' lands on the next source — unless they're ALL cooled, in which
     # case serve the best of them rather than nothing.
@@ -979,6 +1017,8 @@ async def _select_start(cands: list[dict], range_header: str | None,
         it closes its response and records nothing: that is not the source's
         fault."""
         opened: list = []
+        if judge:
+            _direct_started("", token)
         try:
             return await _attempt_once(idx, c, opened)
         except asyncio.CancelledError:
@@ -988,6 +1028,9 @@ async def _select_start(cands: list[dict], range_header: str | None,
                 except BaseException:
                     pass
             raise
+        finally:
+            if judge:
+                _release_direct("", token)
 
     async def _attempt_once(idx, c, opened):
         t0 = time.monotonic()
@@ -1050,7 +1093,7 @@ async def _select_start(cands: list[dict], range_header: str | None,
                     t_first = now
                 prebuf.append(chunk)
                 got += len(chunk)
-                if not eval_full or got >= EVAL_BYTES or now - t0 > EVAL_DEADLINE:
+                if got >= sample_bytes or now - t0 > EVAL_DEADLINE:
                     break
         except Exception as e:
             logger.info(f"proxy start: cand {idx} read fail ({type(e).__name__})")
@@ -1316,7 +1359,7 @@ async def _open_twin(entry, cand, cur, end, tried):
         tried.add(tw["u"])
         rh = f"bytes={cur}-" + (str(end) if end is not None else "")
         try:
-            resp = await _send(tw, rh)
+            resp = await _open_range(tw, rh)
         except Exception:
             continue
         if not _range_response_ok(resp, rh, expected_total=want_total):
@@ -1443,10 +1486,14 @@ def _mark_rejected(state: dict, *, sig: str, label: str, node: str, token: str,
 _REJECT_SILENCE_SECS = 15.0
 
 
-def _arm_reject_timer(e: "_Entry", token: str, state: dict | None = None) -> None:
+def _arm_reject_timer(e: "_Entry | None", token: str, state: dict | None = None,
+                      *, sig="", picker="", media_id="") -> None:
     scoped = state is not None
     if state is None:
+        assert e is not None
         state = e.playfail
+    if e is not None:
+        sig, picker, media_id = _release_sig(e), e.picker, e.media_id
     if (not PLAYER_REJECT_STARTS or state.get("rejected")
             or state.get("real_play")
             or state.get("false_starts", 0) < PLAYER_REJECT_STARTS
@@ -1464,10 +1511,12 @@ def _arm_reject_timer(e: "_Entry", token: str, state: dict | None = None) -> Non
             # landed while we slept are the player reopening the file rather
             # than reading on through it.
             churn = state.get("false_starts", 0) - armed_at
-            if scoped and _direct_viewers[token]:
-                return
-            quiet = (e.consumers == 0
-                     and time.time() - (e.last or 0.0) >= _REJECT_SILENCE_SECS)
+            if scoped:
+                quiet = (not _direct_viewers[token] and not state.get("readers")
+                         and time.monotonic() - state.get("last", 0) >= _REJECT_SILENCE_SECS)
+            else:
+                quiet = (e.consumers == 0
+                         and time.time() - (e.last or 0.0) >= _REJECT_SILENCE_SECS)
             if not quiet and churn < PLAYER_REJECT_STARTS:
                 # Reattached or resolved meanwhile. `consumers` alone was too
                 # strict twice over: a range past the write head is served
@@ -1484,8 +1533,8 @@ def _arm_reject_timer(e: "_Entry", token: str, state: dict | None = None) -> Non
                 # treating it as a release-wide decoder verdict.
                 state["rejected"] = True
                 telemetry.record_buffer(
-                    "player_retry", sig=_release_sig(e), picker=e.picker,
-                    media_id=e.media_id, reason="repeated startup disconnects")
+                    "player_retry", sig=sig, picker=picker,
+                    media_id=media_id, reason="repeated startup disconnects")
                 return
             _mark_rejected(state, sig=_release_sig(e),
                            label=(e.source or {}).get("lbl", ""), node=e.node,
@@ -1567,7 +1616,8 @@ def _note_recovery(e: "_Entry", token: str) -> None:
                             reason="played after player-rejected swap")
 
 
-async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, net):
+async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, net,
+                waitlog=None):
     t0 = time.monotonic()
     open_ended = end is None
     _, span = _response_span(resp, entry.get("total"))
@@ -1588,8 +1638,8 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
     # mid-stream buffering the start-eval can't catch.
     up_bytes, up_time = 0, 0.0
     win: deque = deque()                     # (up_time, up_bytes) for buffering detect
-    waitlog = _WaitLog(picker=entry.get("picker", ""), media_id=entry.get("id", ""),
-                       mode="direct")
+    waitlog = waitlog or _WaitLog(picker=entry.get("picker", ""),
+                                   media_id=entry.get("id", ""), mode="direct")
 
     async def _swap_to(target) -> None:
         """Splice to an opened byte-identical twin: close the current source and
@@ -1665,7 +1715,8 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                     # Proactive twin-splice: if the source can't keep up over a
                     # real source-limited window and a healthier twin node exists,
                     # jump to it before the viewer's buffer drains.
-                    if TWIN_PROACTIVE and splices < SPLICE_MAX and cand.get("need"):
+                    if (TWIN_SPLICE and TWIN_PROACTIVE and splices < SPLICE_MAX
+                            and cand.get("need") and (limit is None or cur < limit)):
                         win.append((up_time, up_bytes))
                         # Keep win[0] as an anchor just *past* the window so the
                         # measured span dt can actually reach SPLICE_WINDOW.
@@ -1673,7 +1724,8 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                             win.popleft()
                         dt, db = up_time - win[0][0], up_bytes - win[0][1]
                         if dt >= SPLICE_WINDOW and db / dt < cand["need"] * SPLICE_MARGIN:
-                            target = await _open_twin(entry, cand, cur, retry_end, tried)
+                            target = await _ready_upgrade(
+                                _open_twin(entry, cand, cur, retry_end, tried), cand)
                             if target:
                                 splices += 1
                                 await _swap_to(target)
@@ -1707,7 +1759,7 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                     await asyncio.sleep(_reconnect_delay(streak))
                     rh = f"bytes={cur}-" + (str(retry_end) if retry_end is not None else "")
                     try:
-                        r2 = await _send(cand, rh)
+                        r2 = await waitlog.open(cand, rh, cur, entry.get("total"))
                     except Exception:
                         continue
                     if _range_response_ok(r2, rh,
@@ -1764,13 +1816,18 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                               reconnects=reconnects, reason=reason,
                               net=net, session=token, up_mbps=up_mbps, slow=slow,
                               waits=waitlog.summary())
-        if reason == "client_gone" or served >= _REAL_PLAY_BYTES:
+        state = entry.setdefault("_playfail", {}).setdefault(_cache_id(cand), {})
+        state["last"] = time.monotonic()
+        if ((reason == "client_gone" and (limit is None or cur < limit))
+                or served >= _REAL_PLAY_BYTES or (served and time.monotonic() - t0 >= _REAL_PLAY_SECS)):
             _note_consumer_close(
-                entry.setdefault("_playfail", {}).setdefault(_cache_id(cand), {}),
+                state,
                 sig=cand.get("sig") or "", label=cand.get("lbl", ""),
                 node=net.get("node", ""), token=token,
                 picker=entry.get("picker", ""), media_id=entry.get("id", ""),
                 served=served, dur=time.monotonic() - t0, offset=offset)
+            _arm_reject_timer(None, token, state, sig=cand.get("sig", ""),
+                              picker=entry.get("picker", ""), media_id=entry.get("id", ""))
 
 
 # ── server-side read-ahead buffer (producer/consumer cache on NVMe) ──────────
@@ -2066,6 +2123,20 @@ def _write_all(f, data: bytes) -> None:
         view = view[n:]
 
 
+async def _cache_io(operation, *args):
+    """Keep disk latency off the playback loop. One outstanding operation per
+    file bounds memory. Don't let cancellation close a file still in use."""
+    pending = asyncio.get_running_loop().run_in_executor(None, operation, *args)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        try:
+            await pending
+        except Exception:
+            pass
+        raise
+
+
 def _retire_failed(e: _Entry) -> None:
     """Remove a failed generation without letting its eventual cleanup delete a
     replacement entry that uses the same signature/path namespace."""
@@ -2279,12 +2350,14 @@ async def _open_verified(e: _Entry, c: dict, offset: int) -> tuple | None:
     The overlap is the whole point: matching length and a well-formed 206 say
     only that some file of the right size exists there. Replaying bytes we hold
     says it is *this* file. Nothing is written from an unverified source."""
-    want = _cached_slice(e, offset - SPLICE_VERIFY_BYTES, SPLICE_VERIFY_BYTES)
+    want = await asyncio.to_thread(
+        _cached_slice, e, offset - SPLICE_VERIFY_BYTES, SPLICE_VERIFY_BYTES)
     if want is None:
         return None
     rh = f"bytes={offset - len(want)}-"
     try:
-        resp = await _send(c, rh)
+        async with asyncio.timeout(_SIDE_READ_SECS):
+            resp = await _open_range(c, rh)
     except Exception:
         return None
     spliced = False
@@ -2317,7 +2390,7 @@ async def _open_verified(e: _Entry, c: dict, offset: int) -> tuple | None:
                 pass
 
 
-async def _resume_elsewhere(e: _Entry, tried: set) -> tuple | None:
+async def _resume_elsewhere(e: _Entry, tried: set, *, speculative=False) -> tuple | None:
     """Last resort when nothing byte-identical can resume: try the rest of this
     title's ranked pool, each one proving itself against bytes already cached."""
     offset = e.avail
@@ -2337,8 +2410,10 @@ async def _resume_elsewhere(e: _Entry, tried: set) -> tuple | None:
         if got is None:
             continue
         cand, resp, it = got
-        e.source = cand
         tried.add(url)
+        if speculative:
+            return got  # the producer commits only after the first new byte
+        e.source = cand
         logger.info(f"bufcache {e.sig}: cross-source splice at {offset} -> "
                     f"{cand.get('lbl', '')!r} "
                     f"({SPLICE_VERIFY_BYTES // 1024} KB verified)")
@@ -2367,7 +2442,7 @@ async def _connect_resume(e: _Entry, tried: set, prefer_new: bool = False) -> tu
                 continue                          # no byte-identity proof for a twin
             rh = f"bytes={offset}-"
             try:
-                resp = await _send(c, rh)
+                resp = await _open_range(c, rh)
             except Exception:
                 continue
             if not _range_response_ok(resp, rh, expected_total=e.total):
@@ -2379,19 +2454,16 @@ async def _connect_resume(e: _Entry, tried: set, prefer_new: bool = False) -> tu
                 continue
             if not e.total and gt:
                 e.total = gt
-            e.source = c
+            if not prefer_new:
+                e.source = c
             tried.add(c["u"])
             return c, resp, resp.aiter_raw()
         return None
 
     if prefer_new:
-        # Called because *this* source is the problem (sustained slow), so
-        # reconnecting to it is the one outcome that helps nobody. Exhaust every
-        # genuinely different source — twins first, then the verified pool —
-        # before coming back to it.
-        return (await attempt(others)
-                or await _resume_elsewhere(e, tried)
-                or await attempt(current))
+        # The original is still connected. Only a new source can improve it.
+        return (await attempt([c for c in others if c["u"] not in tried])
+                or await _resume_elsewhere(e, tried, speculative=True))
     # Nothing with a provable identity came back. Rather than truncate the film
     # mid-scene, let the rest of the title's pool try to earn the splice.
     return await attempt(current + others) or await _resume_elsewhere(e, tried)
@@ -2409,7 +2481,12 @@ async def _resume_patiently(e: _Entry, tried: set) -> tuple | None:
     attempt = 0
     while True:
         attempt += 1
-        nxt = await _connect_resume(e, tried)
+        try:
+            # Zero keeps the existing single-attempt behavior.
+            async with asyncio.timeout_at(deadline if BUFFER_RESUME_BUDGET > 0 else None):
+                nxt = await _connect_resume(e, tried)
+        except TimeoutError:
+            return None
         if nxt is not None:
             return nxt
         delay = min(0.5 * 2 ** (attempt - 1), 8.0)
@@ -2435,7 +2512,11 @@ async def _revive(e: _Entry, token: str) -> bool:
         return False                      # it failed for want of disk, not source
     e.reviving = True
     try:
-        nxt = await _connect_resume(e, set())
+        try:
+            async with asyncio.timeout(_stall_limit(e.source) or _SIDE_READ_SECS):
+                nxt = await _connect_resume(e, set())
+        except TimeoutError:
+            return False
         if nxt is None:
             return False
         _, resp, it = nxt
@@ -2469,10 +2550,41 @@ def _fill_pause(e: _Entry) -> str:
         return ""
     if e.avail - e.head > BUFFER_AHEAD_BYTES:
         return "ahead-limit"
+    # A player fetching consecutive ranges briefly releases its reader
+    # between requests. Don't tear down its fill for another viewer's open.
+    if e.head and not _direct_requests[e.sig] and time.time() - e.last < 3.0:
+        return ""
     if not e.consumers and (_direct_requests or any(
             other.waiting for other in _entries.values())):
         return "foreground"
     return ""
+
+
+async def _ready_upgrade(open_candidate, original: dict) -> tuple | None:
+    """Only trade a slow connection for one that delivers the next byte."""
+    response = None
+    accepted = False
+    try:
+        async with asyncio.timeout(_UPGRADE_BUDGET):
+            nxt = await open_candidate
+            if nxt is None:
+                return None
+            cand, response, it, *metadata = nxt
+            if cand["u"] == original["u"]:
+                return None
+            first = await _next_chunk(it, cand)
+            if not first:
+                return None
+            accepted = True
+            return cand, response, _chain(first, it), *metadata
+    except Exception:
+        return None
+    finally:
+        if response is not None and not accepted:
+            try:
+                await response.aclose()
+            except Exception:
+                pass
 
 
 async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
@@ -2490,6 +2602,7 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
     # Slow-switch backoff. When a switch finds nothing new it can only come back
     # to the source it is fleeing; doing that every window repays the first-byte cost each time and makes a slow fill slower.
     switch_misses = 0
+    switches = 0
     next_switch_at = 0.0
     space_due = 0                      # bytes until the next free-space check
     node = telemetry.netinfo(resp).get("node", "") if resp else ""
@@ -2501,8 +2614,8 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
         else:
             f = open(e.path, "wb", buffering=0)
             os.chmod(e.path, 0o600)
-        for chunk in prebuf:
-            _write_all(f, chunk)
+        if prebuf:
+            await _cache_io(_write_all, f, b"".join(prebuf))
         async with e.cond:
             e.avail += sum(len(c) for c in prebuf)
             e.cond.notify_all()
@@ -2689,7 +2802,7 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
                     raise _DiskFull(f"under {BUFFER_MIN_FREE_BYTES // 1024 ** 2} "
                                     f"MB free on the cache volume")
             try:
-                _write_all(f, chunk)
+                await _cache_io(_write_all, f, chunk)
             except OSError as ex:
                 if ex.errno not in (errno.ENOSPC, errno.EDQUOT):
                     raise
@@ -2700,7 +2813,7 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
                     raise _DiskFull("disk full") from ex
                 f.seek(e.avail)
                 try:
-                    _write_all(f, chunk)
+                    await _cache_io(_write_all, f, chunk)
                 except OSError as again:
                     if again.errno in (errno.ENOSPC, errno.EDQUOT):
                         raise _DiskFull("disk full") from again
@@ -2713,7 +2826,7 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
             # Proactive twin-switch: a sustained-slow source with a reader sitting
             # at the write head (buffer drained) — jump to a healthier twin node.
             need = (e.source or {}).get("need") or 0
-            if TWIN_SPLICE and need:
+            if TWIN_SPLICE and TWIN_PROACTIVE and switches < SPLICE_MAX and need:
                 now = time.monotonic()
                 up_bytes += len(chunk)
                 win.append((now, up_bytes))
@@ -2736,6 +2849,7 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
                                          and c.get("u") != (e.source or {}).get("u")
                                          for c in e.pool))
                 if (dt >= BUFFER_SLOW_WINDOW and reader_at_edge
+                        and (not e.total or e.avail < e.total)
                         and (twins or elsewhere) and now >= next_switch_at
                         and db / dt < need * BUFFER_SLOW_MARGIN):
                     rate = round(db / dt / 1e6, 2)
@@ -2747,13 +2861,9 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
                         dbr=(e.source or {}).get("dbr", ""), node=node,
                         offset=e.avail, total=e.total, mbps=rate,
                         reason="below need at write head")
-                    try:
-                        await resp.aclose()
-                    except Exception:
-                        pass
-                    fleeing = (e.source or {}).get("u")
-                    nxt = await _connect_resume(e, tried, prefer_new=True)
-                    if nxt is None or (nxt[0] or {}).get("u") == fleeing:
+                    nxt = await _ready_upgrade(
+                        _connect_resume(e, tried, prefer_new=True), e.source)
+                    if nxt is None:
                         # Nothing better exists: back off (15 s, doubling to
                         # 2 min) and make sure the *next* play of this title
                         # doesn't choose this copy again.
@@ -2766,8 +2876,13 @@ async def _produce(e: _Entry, token: str, resp, it, prebuf: list,
                             reputation.cooldown(sig)
                     else:
                         switch_misses = 0
-                    if nxt is not None:
-                        _, resp, it = nxt
+                        switches += 1
+                        previous = resp
+                        e.source, resp, it = nxt
+                        try:
+                            await previous.aclose()
+                        except Exception:
+                            pass
                         node = telemetry.netinfo(resp).get("node", "")
                         e.node = node
                         telemetry.record_buffer(
@@ -2821,8 +2936,7 @@ async def _get_or_start_entry_once(token: str, session: dict, cands: list,
     `warm` selects without verdicts and marks a new entry as a warm's."""
     retired: list[_Entry] = []
     reuse = None
-    failures = session.get("_playfail", {})
-    cands = [c for c in cands if not failures.get(_cache_id(c), {}).get("rejected")]
+    cands = _opening_candidates(session, cands)
     if not cands:
         return None
     available = [c for c in cands
@@ -2988,6 +3102,9 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
     """Stream bytes [offset, end] to the player out of the cache file, waiting on
     the producer for anything not written yet. Holds a consumer ref for its whole
     life (incremented before the first await) so the reaper can't evict mid-read."""
+    _sess = _lookup(token) or {}
+    state = _sess.setdefault("_playfail", {}).setdefault(e.sig, {})
+    state["readers"] = state.get("readers", 0) + 1
     e.consumers += 1
     t0 = time.monotonic()
     served, pos, reason, f = 0, offset, "eof", None
@@ -2997,7 +3114,8 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
     try:
         for _ in range(100):                            # file appears the instant the producer starts
             try:
-                f = open(e.path, "rb")
+                f = open(e.path, "rb", buffering=0)
+                f.seek(offset)
                 break
             except FileNotFoundError:
                 await asyncio.sleep(0.02)
@@ -3010,8 +3128,7 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
                 break
             if pos < e.avail:
                 upto = min(e.avail, hi) if hi is not None else e.avail
-                f.seek(pos)
-                data = f.read(min(upto - pos, BUFFER_READ_CHUNK))
+                data = await _cache_io(f.read, min(upto - pos, BUFFER_READ_CHUNK))
                 if not data:
                     await asyncio.sleep(0.02)
                     continue
@@ -3051,8 +3168,8 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
                         timed_out = True
                     finally:
                         e.waiting -= 1
-                waitlog.note(time.monotonic() - w0, cand=e.source, offset=pos,
-                             total=e.total, avail=e.avail, node=e.node)
+                        waitlog.note(time.monotonic() - w0, cand=e.source, offset=pos,
+                                     total=e.total, avail=e.avail, node=e.node)
                 if timed_out:
                     reason = "stall_timeout"
                     break
@@ -3066,6 +3183,8 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
             except Exception:
                 pass
         e.consumers -= 1
+        state["readers"] -= 1
+        state["last"] = time.monotonic()
         e.last = time.time()
         async with e.cond:
             e.cond.notify_all()                         # let the producer re-evaluate
@@ -3075,7 +3194,6 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
             # viewer on it is whoever opened the file first — crediting them
             # for someone else's play would quietly corrupt watch history. The
             # token is the per-viewer capability.
-            _sess = _lookup(token) or {}
             telemetry.record_play({"picker": e.picker, "id": e.media_id,
                                    "viewer": _sess.get("viewer", ""),
                                    "viewer_key": _sess.get("viewer_key", ""),
@@ -3085,7 +3203,6 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
                                   dur=time.monotonic() - t0, ttfb=0.0, reconnects=0,
                                   reason=reason, session=token,
                                   net={"node": e.node}, waits=waitlog.summary())
-            state = _sess.setdefault("_playfail", {}).setdefault(e.sig, {})
             dur = time.monotonic() - t0
             if ((reason == "client_gone" and (end is None or pos <= end))
                     or served >= _REAL_PLAY_BYTES or (served and dur >= _REAL_PLAY_SECS)):
@@ -3136,12 +3253,72 @@ def _release_direct(cache_id: str, token: str) -> None:
 
 
 async def _send_foreground(cand: dict, range_header: str | None,
-                           cache_id: str, token: str):
+                           cache_id: str, token: str, waitlog: _WaitLog,
+                           offset: int, total: int | None):
     _direct_started(cache_id, token)
     try:
-        return await _send(cand, range_header)
+        return await waitlog.open(cand, range_header, offset, total)
     finally:
         _release_direct(cache_id, token)
+
+
+# A mid-file resume after a restart has no prefix producer. Once the player
+# has actually consumed 2 MiB, keep its one validated range moving through a
+# short local queue, including retries. Never wait for room behind another
+# viewer. Requests beyond the slot limit stream directly as before.
+_SEEK_CONFIRM_BYTES = 2 * 1024 * 1024
+_SEEK_WINDOW_BYTES = 64 * 1024 * 1024
+_seek_slots = asyncio.Semaphore(3)
+
+
+async def _seek_window(chunks):
+    """Start immediately. Only a sustained read earns speculative bytes."""
+    delivered = 0
+    async for chunk in chunks:
+        delivered += len(chunk)
+        yield chunk
+        if delivered >= _SEEK_CONFIRM_BYTES:
+            break
+    else:
+        return
+
+    limit = min(_SEEK_WINDOW_BYTES, BUFFER_AHEAD_BYTES)
+    if limit <= 0 or _seek_slots.locked():
+        async for chunk in chunks:
+            yield chunk
+        return
+
+    async with _seek_slots:
+        # Bound item count as well as bytes for fragmented HTTP bodies.
+        queue = asyncio.Queue(maxsize=4096)
+        space = asyncio.Event()
+        queued = 0
+
+        async def fill():
+            nonlocal queued
+            try:
+                async for chunk in chunks:
+                    while queued + len(chunk) > limit and queued:
+                        space.clear()
+                        await space.wait()
+                    queued += len(chunk)
+                    await queue.put(chunk)
+            except Exception as exc:
+                await queue.put(exc)
+            else:
+                await queue.put(None)
+
+        task = asyncio.create_task(fill())
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                queued -= len(item)
+                space.set()
+                yield item
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def _serve_direct(session: dict, cands: list, request, token: str,
@@ -3177,9 +3354,15 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                  if c is anchor or (cid and _cache_id(c) == cid)]
     cache_id = session.get("bufcid") or session.get("bufsig") or ""
     started = time.monotonic()
+    waitlog = _WaitLog(picker=session.get("picker", "") or "",
+                       media_id=session.get("id", "") or "",
+                       mode="seek" if seek else "direct")
+    if suffix and expected_total:
+        offset = max(0, expected_total - suffix)
     for c in order:
         try:
-            resp = await _send_foreground(c, rh, cache_id, token)
+            resp = await _send_foreground(c, rh, cache_id, token, waitlog,
+                                          offset, expected_total)
         except Exception as exc:
             telemetry.record_buffer(
                 "direct_error", sig=c.get("sig", ""),
@@ -3196,7 +3379,7 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                 global _direct_seq
                 current = resp
                 base, promised = _response_span(current, expected_total)
-                sent, retries, retry_mark, reconnects = 0, 0, 0, 0
+                sent = reconnects = 0
                 reason = "eof"
                 streaming_started = time.monotonic()
                 _direct_seq += 1
@@ -3219,46 +3402,41 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                 }
                 _direct[card_id] = card
                 _direct_started(cache_id, token)
-                waitlog = _WaitLog(picker=session.get("picker", "") or "",
-                                   media_id=session.get("id", "") or "",
-                                   mode="seek" if seek else "direct")
-                try:
+
+                async def fetch():
+                    nonlocal current, reconnects, reason
+                    fetched = retries = retry_mark = 0
                     while True:
                         failed = False
                         try:
                             it = current.aiter_raw()
-                            while promised is None or sent < promised:
-                                r0 = time.monotonic()
+                            while promised is None or fetched < promised:
                                 try:
                                     chunk = await _next_chunk(it, cand)
                                 except StopAsyncIteration:
                                     break
-                                finally:
-                                    waitlog.note(time.monotonic() - r0, cand=cand,
-                                                 offset=base + sent,
-                                                 total=expected_total)
                                 if promised is not None:
-                                    chunk = chunk[:promised - sent]
-                                sent += len(chunk)
+                                    chunk = chunk[:promised - fetched]
+                                fetched += len(chunk)
                                 yield chunk
                         except asyncio.CancelledError:
                             raise
                         except Exception:
                             failed = True
-                        if not failed and (promised is None or sent >= promised):
+                        if not failed and (promised is None or fetched >= promised):
                             break
                         # Same budget rules as _body: spaced attempts, and the
                         # streak refills after real progress. A failed attempt
                         # retries the *reconnect*, never the closed response —
                         # re-reading that used to burn a second retry instantly.
-                        if sent - retry_mark >= _RECONNECT_RESET_BYTES:
+                        if fetched - retry_mark >= _RECONNECT_RESET_BYTES:
                             retries = 0
-                        retry_mark = sent
+                        retry_mark = fetched
                         try:
                             await current.aclose()
                         except Exception:
                             pass
-                        absolute = base + sent
+                        absolute = base + fetched
                         last = base + promised - 1 if promised is not None else None
                         resume = f"bytes={absolute}-" + (str(last) if last is not None else "")
                         nxt = None
@@ -3267,7 +3445,7 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                             reconnects += 1
                             await asyncio.sleep(_reconnect_delay(retries))
                             try:
-                                attempt = await _send(cand, resume)
+                                attempt = await _open_range(cand, resume)
                             except Exception:
                                 continue
                             if _range_response_ok(
@@ -3287,10 +3465,31 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                                 media_id=session.get("id", ""),
                                 source=cand.get("lbl", ""),
                                 dbr=cand.get("dbr", ""),
-                                reason=f"premature-eof:{sent}/{promised}")
+                                reason=f"premature-eof:{fetched}/{promised}")
                             break
                         current = nxt
-                except asyncio.CancelledError:
+
+                try:
+                    # Only count bytes delivered to the player and waits that
+                    # exhausted the queue. A hidden reconnect isn't a stall.
+                    forward = (PROXY_BUFFER and seek and suffix is None
+                               and promised is not None
+                               and promised > max(BUFFER_TAIL_BYTES, _SEEK_CONFIRM_BYTES))
+                    async with aclosing(fetch()) as chunks:
+                        stream = _seek_window(chunks) if forward else chunks
+                        async with aclosing(stream):
+                            while True:
+                                before = time.monotonic()
+                                try:
+                                    chunk = await anext(stream)
+                                except StopAsyncIteration:
+                                    break
+                                finally:
+                                    waitlog.note(time.monotonic() - before, cand=cand,
+                                                 offset=base + sent, total=expected_total)
+                                sent += len(chunk)
+                                yield chunk
+                except (asyncio.CancelledError, GeneratorExit):
                     reason = "client_gone"
                     raise
                 finally:
@@ -3300,11 +3499,12 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                         await current.aclose()
                     except Exception:
                         pass
-                    if cache_id and (sent >= _REAL_PLAY_BYTES or
-                                     (seek and sent and time.monotonic() -
-                                      streaming_started >= _REAL_PLAY_SECS)):
-                        session.setdefault("_playfail", {}).setdefault(
-                            cache_id, {})["real_play"] = True
+                    if cache_id:
+                        state = session.setdefault("_playfail", {}).setdefault(cache_id, {})
+                        state["last"] = time.monotonic()
+                        if sent >= _REAL_PLAY_BYTES or (seek and sent and time.monotonic() -
+                                                       streaming_started >= _REAL_PLAY_SECS):
+                            state["real_play"] = True
                     telemetry.record_play(
                         {**session, "pos": base, "total": expected_total or _total_of(resp)},
                         cand, session.get("pin") or 0, served=sent,
@@ -3342,7 +3542,8 @@ async def _fetch_tail(e: _Entry) -> None:
     # no reason to use the ambiguous form at all.
     rh = f"bytes={e.total - want}-{e.total - 1}"
     try:
-        resp = await _send(e.source, rh)
+        async with asyncio.timeout(_SIDE_READ_SECS):
+            resp = await _send(e.source, rh)
     except Exception as ex:
         # Say so. This used to fail completely silently, and the absence of the
         # success line below is indistinguishable from "the feature is off" —
@@ -3447,14 +3648,16 @@ async def _serve_buffered(token: str, session: dict, cands: list, offset: int,
         session.pop("bufsig", None)
         session.pop("bufcid", None)
         e = None
-    if (e is None or e.failed) and offset == 0:         # opening/retry starts a clean fill
+    if offset == 0 and (e is None or (
+            e.failed and (end is None or end >= e.avail))):
         e = await _get_or_start_entry(token, session, cands)
     if e is None:                                       # seek-first, or no source at all
         if offset == 0:
             return Response(status_code=502)
         source = _selected_candidate(session, cands) if offset > 0 else None
         source = _skip_rejected(source, cands)
-        return await _serve_direct(session, cands, request, token, source=source)
+        return await _serve_direct(session, cands, request, token, source=source,
+                                   expected_total=session.get("total"))
     e.last = time.time()
     if e.warm:
         # The viewer pressed Play on a warmed title. From here it is an
@@ -3470,10 +3673,14 @@ async def _serve_buffered(token: str, session: dict, cands: list, offset: int,
                                  "Content-Range": f"bytes */{e.total}"})
     if e.total is not None and end is not None:
         end = min(end, e.total - 1)
-    if e.failed and offset > 0:
-        # A viewer part-way through a film whose producer gave up: resume the
-        # fill at its write head rather than leave the rest of the title to a
-        # cold upstream fetch per range (see _revive).
+    # A cached index beats even a short wait for a running fill. Recover a
+    # failed prefix only at its edge. Readers behind it can play immediately
+    # and _consume handles recovery if they run out of cached bytes.
+    if had_range:
+        tail = _tail_response(e, offset, end)
+        if tail is not None:
+            return tail
+    if e.failed and offset == e.avail and offset > 0:
         await _revive(e, token)
     # A reader landing at (or just past) a running producer's write head — the
     # usual shape of a player reopening after its connection dropped — waits for
@@ -3485,11 +3692,6 @@ async def _serve_buffered(token: str, session: dict, cands: list, offset: int,
     # Seek ahead of what's cached (and not done): pass through directly rather than
     # block waiting for the sequential fill to reach it.
     if offset >= e.avail and not e.complete and not near_head:
-        # Index/cue reads land here: serve them from the warmed tail with zero
-        # upstream round-trips. This is the range every player asks for on open.
-        tail = _tail_response(e, offset, end)
-        if tail is not None:
-            return tail
         # Serving this range directly must not read as "nobody is watching".
         # This request is a reader — it just wants bytes the fill hasn't reached
         # — so wake the producer. Without this it stays parked on its consumer
@@ -3524,7 +3726,8 @@ async def _serve_buffered(token: str, session: dict, cands: list, offset: int,
 # timestamp: Easynews and debrid CDNs answer one in ~0.3 s, while direct usenet
 # re-runs an interpolation search over NNTP headers (7.7 s cold, measured) —
 # a high-quality usenet standby would spend the very buffer the switch exists
-# to protect. Within a cost class the picker's own order stands.
+# to protect. Within a cost class prefer a lighter copy with measured
+# headroom, keeping the picker's order when evidence is inconclusive.
 _STANDBY_MAX = 3
 _STALL_REPORT_SECS = 15.0
 
@@ -3575,9 +3778,13 @@ def _standby_candidates(session: dict) -> list[dict]:
                 or _candidate_rejected(c)):
             continue
         seen.add(url)
-        out.append((_seek_cost(c) == "high", rank, c))
-    out.sort(key=lambda item: item[:2])
-    return [c for _, _, c in out[:_STANDBY_MAX]]
+        need, speed = c.get("need") or 0, c.get("speed") or 0
+        lighter = 0 < need < (current.get("need") or 0)
+        preferred = lighter and speed >= need * probe.SAFETY_FACTOR
+        unsustainable = 0 < speed < need
+        out.append((_seek_cost(c) == "high", unsustainable, not preferred, rank, c))
+    out.sort(key=lambda item: item[:-1])
+    return [item[-1] for item in out[:_STANDBY_MAX]]
 
 
 def standby(token: str) -> dict | None:
@@ -3732,10 +3939,14 @@ async def serve(token: str, request) -> Response:
             # A suffix range is the classic on-open index read; the warmed
             # tail answers it from memory.
             if cached.total is not None:
-                tail = _tail_response(cached, max(0, cached.total - suffix),
-                                      None)
+                start = max(0, cached.total - suffix)
+                tail = _tail_response(cached, start, None)
                 if tail is not None:
                     return tail
+                if cached.avail >= cached.total:
+                    status, headers = _cache_headers(cached, start, None, True)
+                    return StreamingResponse(_consume(cached, start, None, token),
+                                             status_code=status, headers=headers)
             return await _serve_direct(entry, cached.cands, request, token,
                                        source=cached.source,
                                        expected_total=cached.total)
@@ -3745,7 +3956,8 @@ async def serve(token: str, request) -> Response:
             return Response(status_code=409, headers={"Accept-Ranges": "bytes"})
         pool = [c for c in (entry.get("pool") or cands)
                 if _cache_id(c) == _cache_id(source)]
-        return await _serve_direct(entry, pool, request, token, source=source)
+        return await _serve_direct(entry, pool, request, token, source=source,
+                                   expected_total=entry.get("total"))
 
     if PROXY_BUFFER and _buffer_usable(entry):
         try:
@@ -3763,10 +3975,15 @@ async def serve(token: str, request) -> Response:
         except Exception:
             logger.exception("bufcache: buffered serve failed, using direct path")
 
+    waitlog = None
     if offset == 0:                                # opening request: failover here
         short_open = end is not None and end < 2047
         probe_range = "bytes=0-2047" if short_open else range_header
-        sel = await _select_start(cands, probe_range, offset,
+        opening = _opening_candidates(entry, cands)
+        selected = _selected_candidate(entry, cands)
+        if short_open and selected is not None and selected in opening:
+            opening = [selected]
+        sel = await _select_start(opening, probe_range, offset,
                                   2047 if short_open else end, token)
         if sel is None:
             telemetry.record_play(entry, cands[0] if cands else {}, -1,
@@ -3774,6 +3991,7 @@ async def serve(token: str, request) -> Response:
                                   reason="all_failed", session=token)
             return Response(status_code=502)
         idx, cand, resp, it, prebuf, ttfb, net = sel
+        idx = cands.index(cand)
         total = _total_of(resp)
         if short_open:
             # Return the requested slice from the verified probe. A metadata
@@ -3781,7 +3999,8 @@ async def serve(token: str, request) -> Response:
             body = b"".join(prebuf)[:end + 1]
             content_type = resp.headers.get("content-type", "application/octet-stream")
             await resp.aclose()
-            if total is None or len(body) != min(total, end + 1):
+            if (total is None or len(body) != min(total, end + 1)
+                    or (cand is selected and entry.get("total") not in (None, total))):
                 return Response(status_code=502)
             _pin_selection(token, entry, cands, cand, total)
             return Response(body, status_code=206, media_type=content_type, headers={
@@ -3795,9 +4014,12 @@ async def serve(token: str, request) -> Response:
         if cand is None:
             return Response(status_code=409, headers={"Accept-Ranges": "bytes"})
         idx = cands.index(cand)
+        waitlog = _WaitLog(picker=entry.get("picker", ""),
+                           media_id=entry.get("id", ""), mode="seek")
         try:
             resp = await _send_foreground(
-                cand, range_header, entry.get("bufcid") or entry.get("bufsig") or "", token)
+                cand, range_header, entry.get("bufcid") or entry.get("bufsig") or "",
+                token, waitlog, offset, entry.get("total"))
         except Exception:
             return Response(status_code=502)
         if not _range_response_ok(resp, range_header,
@@ -3812,5 +4034,6 @@ async def serve(token: str, request) -> Response:
     playback["_playfail"] = entry.setdefault("_playfail", {})
     headers = _fwd_headers(resp)
     status = resp.status_code
-    gen = _body(playback, idx, cand, resp, it, prebuf, offset, end, ttfb, token, net)
+    gen = _body(playback, idx, cand, resp, it, prebuf, offset, end, ttfb, token, net,
+                waitlog=waitlog)
     return StreamingResponse(gen, status_code=status, headers=headers)

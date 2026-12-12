@@ -198,24 +198,33 @@ class ManifestTypeOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(manifest["types"])), len(manifest["types"]))
 
 
-class PlayAttributionTests(unittest.TestCase):
+class PlayAttributionTests(unittest.IsolatedAsyncioTestCase):
     """A buffered proxy entry is keyed by cache id and shared between viewers,
     so the viewer recorded on it is whoever opened the file first. Watch
     history must be attributed from the per-viewer session token instead, or
     the second person to play a cached file is credited to the first."""
 
-    def test_buffered_playback_attributes_to_the_session_not_the_buffer(self):
-        import inspect
-
+    async def test_buffered_playback_attributes_to_the_session_not_the_buffer(self):
+        import asyncio
+        import tempfile
+        from unittest.mock import patch
         from app import proxy
 
-        source = inspect.getsource(proxy)
-        at = source.index('telemetry.record_play({"picker": e.picker')
-        # Window the lines just before the call too: that is where the session
-        # lookup lives.
-        call = source[max(0, at - 400):at + 400]
-        self.assertIn("_lookup(token)", call,
-                      "buffered play must resolve the viewer from the session")
-        self.assertIn('"viewer_key"', call)
-        self.assertNotIn('e.viewer', call,
-                         "must not read the viewer off the shared buffer entry")
+        sessions = {"one": {"viewer": "A", "viewer_key": "a"},
+                    "two": {"viewer": "B", "viewer_key": "b"}}
+        with tempfile.NamedTemporaryFile() as cache, \
+                patch.object(proxy, "_lookup", side_effect=sessions.get), \
+                patch.object(proxy.telemetry, "record_play") as play:
+            cache.write(b"movie")
+            cache.flush()
+            entry = proxy._Entry("shared", cache.name, [], {}, None, 5, "fast", "tt1")
+            entry.avail, entry.complete = 5, True
+
+            async def watch(token):
+                return b"".join([part async for part in proxy._consume(entry, 0, None, token)])
+
+            self.assertEqual([b"movie", b"movie"], await asyncio.gather(watch("one"), watch("two")))
+            self.assertCountEqual(
+                [("one", "A", "a"), ("two", "B", "b")],
+                [(call.kwargs["session"], call.args[0]["viewer"], call.args[0]["viewer_key"])
+                 for call in play.call_args_list])

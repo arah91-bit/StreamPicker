@@ -6,9 +6,12 @@ makes credentialed playlists servable), and the signature must bind (token,
 upstream URL) so the endpoint can't be used as an open proxy.
 """
 
+import asyncio
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
 
 os.environ.setdefault("ADDON_SECRET", "test-secret")
 
@@ -186,6 +189,57 @@ class CandidateBoundResourceTests(unittest.IsolatedAsyncioTestCase):
         q = f"u={u}&c={candidate_key}&s={sig}"
         return Request({"type": "http", "method": "GET", "path": "/",
                         "query_string": q.encode(), "headers": []})
+
+    async def test_slow_prefetch_leaves_capacity_for_playback(self):
+        upcoming = ["https://cdn.example/next.ts", "https://cdn.example/last.ts"]
+        now = "https://cdn.example/current.ts"
+        entry = {"cands": [{"key": "one", "u": BASE}],
+                 "_hlsseqs": {"one|list": [now, *upcoming]}}
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(url, stream):
+            if url in upcoming:
+                started.set()
+                await release.wait()
+            return httpx.Response(200, content=b"segment")
+
+        client = MagicMock()
+        client.build_request.side_effect = lambda method, url, headers: url
+        client.send = AsyncMock(side_effect=send)
+        with patch.object(hlsproxy, "_client", client), \
+                patch.object(hlsproxy, "_BUFFER_CONCURRENCY", 2), \
+                patch.object(hlsproxy, "_buffer_slots", asyncio.Semaphore(2)), \
+                patch.object(hlsproxy, "_bg", set()), \
+                patch.object(hlsproxy, "_active", {}):
+            try:
+                hlsproxy._prefetch_next(entry, now, {}, "one")
+                await asyncio.wait_for(started.wait(), 1)
+                response = await asyncio.wait_for(hlsproxy.serve_resource(
+                    "tok", entry, self.request("tok", now, "one")), 0.5)
+                self.assertEqual(b"segment", response.body)
+            finally:
+                release.set()
+                await asyncio.gather(*hlsproxy._bg)
+
+    async def test_chunked_large_resource_continues_the_same_http_body(self):
+        class Origin(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"chunk1"
+                yield b"chunk2"
+                yield b"chunk3"
+
+        token, url = "tok", "https://cdn.example/movie.mp4"
+        entry = {"cands": [{"key": "one", "u": BASE}]}
+        origin = httpx.Response(200, stream=Origin())
+        with patch.object(hlsproxy._client, "send", AsyncMock(return_value=origin)), \
+                patch.object(hlsproxy, "_active", {}), \
+                patch.object(hlsproxy, "_MAX_SEG_BUF", 8):
+            response = await hlsproxy.serve_resource(
+                token, entry, self.request(token, url, "one"))
+            body = b"".join([chunk async for chunk in response.body_iterator])
+            self.assertEqual(b"chunk1chunk2chunk3", body)
+            self.assertTrue(origin.is_closed)
 
     async def test_bound_resource_uses_its_candidates_headers(self):
         class FakeResp:

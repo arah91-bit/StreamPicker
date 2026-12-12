@@ -15,6 +15,7 @@ import asyncio
 import os
 import re
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -112,6 +113,57 @@ class _EntryCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ProducerResumeTests(_EntryCase):
+    async def test_resume_budget_includes_waiting_for_headers(self):
+        first = _Resp(0, fail_after=HALF)
+        entry = self.entry()
+
+        async def silent(*args):
+            await asyncio.sleep(60)
+
+        with patch.object(proxy, "_send", silent), \
+                patch.object(proxy, "BUFFER_RESUME_BUDGET", 0.05):
+            await asyncio.wait_for(proxy._produce(
+                entry, "tok", first, first.aiter_raw(), []), 1)
+        self.assertTrue(entry.failed)
+        self.assertEqual(HALF, entry.avail)
+
+    async def test_silent_twin_cannot_break_an_advancing_fill(self):
+        source = _cand(need=100_000_000)
+        entry = self.entry(source)
+        twin = _cand(dbr="RD+", u="https://twin.example/f.mkv")
+        entry.cands.append(twin)
+
+        class Slow(_Resp):
+            async def aiter_raw(self):
+                async for chunk in super().aiter_raw():
+                    await asyncio.sleep(0.01)
+                    yield chunk
+
+        class Silent(_Resp):
+            async def aiter_raw(self):
+                await asyncio.sleep(60)
+                yield b""
+
+        original = Slow(0, chunk=TOTAL // 8)
+        replacements = []
+
+        async def backup(candidate, header):
+            self.assertIs(twin, candidate)
+            response = Silent(int(header[6:-1]))
+            replacements.append(response)
+            return response
+
+        with patch.object(proxy, "_send", backup), \
+                patch.object(proxy, "BUFFER_SLOW_WINDOW", 0.015):
+            await asyncio.wait_for(proxy._produce(
+                entry, "tok", original, original.aiter_raw(), []), 2)
+        self.assertEqual(1, len(replacements))
+        self.assertTrue(replacements[0].closed)
+        self.assertIs(source, entry.source)
+        self.assertTrue(entry.complete)
+        with open(entry.path, "rb") as cache:
+            self.assertEqual(DATA, cache.read())
+
     async def test_one_refused_reconnect_no_longer_fails_the_buffer(self):
         first = _Resp(0, fail_after=HALF)
         up = _Upstream(["refuse", None])
@@ -146,6 +198,38 @@ class ReviveTests(_EntryCase):
             f.write(DATA[:HALF])
         e.avail, e.failed = HALF, True
         return e
+
+    async def test_failed_fill_does_not_delay_cached_reads_or_deep_seeks(self):
+        e = self.failed_entry()
+        e.tail, e.tail_off = DATA[-256:], TOTAL - 256
+        session = {"bufcid": e.sig, "cands": e.cands, "total": TOTAL}
+        up = _Upstream([])
+        with patch.object(proxy, "_send", new=up), \
+                patch.object(proxy, "_lookup", return_value=session), \
+                patch.object(proxy, "PROXY_BUFFER", True):
+            for start in (128, TOTAL - 128, HALF + 1024):
+                header = f"bytes={start}-{start + 63}"
+                req = MagicMock(method="GET", headers={"range": header})
+                response = await proxy.serve("tok", req)
+                body = await _drain(response.body_iterator) if hasattr(
+                    response, "body_iterator") else response.body
+                self.assertEqual(DATA[start:start + 64], body)
+        self.assertEqual([f"bytes={HALF + 1024}-{HALF + 1087}"], up.ranges)
+
+    async def test_complete_cache_answers_suffix_without_an_origin(self):
+        e = self.entry()
+        with open(e.path, "wb") as f:
+            f.write(DATA)
+        e.avail, e.complete = TOTAL, True
+        session = {"bufcid": e.sig, "cands": e.cands, "total": TOTAL}
+        req = MagicMock(method="GET", headers={"range": "bytes=-8000"})
+        with patch.object(proxy, "_send", side_effect=httpx.ConnectError("gone")), \
+                patch.object(proxy, "_lookup", return_value=session):
+            response = await proxy.serve("tok", req)
+            self.assertEqual(206, response.status_code)
+            self.assertEqual(DATA[-8000:], await _drain(response.body_iterator))
+            self.assertEqual(f"bytes {TOTAL - 8000}-{TOTAL - 1}/{TOTAL}",
+                             response.headers["content-range"])
 
     async def test_a_failed_entry_resumes_at_its_write_head(self):
         e = self.failed_entry()
@@ -189,6 +273,48 @@ class DirectBudgetTests(unittest.IsolatedAsyncioTestCase):
                   patch("app.proxy._RECONNECT_RESET_BYTES", 16 * 1024)):
             p.start()
             self.addCleanup(p.stop)
+
+    async def test_direct_proactive_switch_also_requires_a_playable_body(self):
+        first = _cand(cid="torrent:one", need=100_000_000, auto=True)
+        twin = _cand(cid="torrent:one", dbr="RD+", auto=True, u="https://twin.example/movie")
+        session = {"cands": [first, twin], "auto": True, "total": TOTAL}
+        original = _Resp(0, chunk=HALF // 2)
+
+        async def slow():
+            async for block in original.aiter_raw():
+                await asyncio.sleep(0.01)
+                yield block
+
+        async def failing(*args):
+            return _Resp(HALF, fail_after=0)
+
+        with patch.object(proxy, "SPLICE_WINDOW", 0.005), \
+                patch.object(proxy, "_send", side_effect=failing) as send, _quick_backoff():
+            body = await _drain(proxy._body(session, 0, first, original, slow(),
+                                           [], 0, None, 0, "tok", {}))
+        self.assertEqual(DATA, body)
+        self.assertEqual(1, send.await_count)
+
+    async def test_disconnected_opens_move_only_this_session_to_a_backup(self):
+        first = _cand(key="one")
+        backup = _cand(key="two", cid="url:two", u="https://backup.example/movie")
+        session = {"cands": [first, backup], "sel": "one", "total": TOTAL}
+
+        async def interrupted():
+            yield DATA[:1024]
+            raise asyncio.CancelledError()
+
+        with patch.object(proxy, "_REJECT_SILENCE_SECS", 0.02), \
+                patch.object(proxy, "PLAYER_REJECT_STARTS", 2):
+            for _ in range(2):
+                with self.assertRaises(asyncio.CancelledError):
+                    await _drain(proxy._body(session, 0, first, _Resp(0), interrupted(),
+                                             [], 0, None, 0.0, "tok", {}))
+            await asyncio.sleep(0.05)
+        self.assertEqual([backup], proxy._opening_candidates(session, session["cands"]))
+        self.assertEqual([first], proxy._opening_candidates(session, [first]))
+        self.assertEqual([first, backup], proxy._opening_candidates({}, session["cands"]))
+        proxy.reputation.cooldown.assert_not_called()
 
     async def test_four_spread_out_blips_do_not_end_a_direct_stream(self):
         """RECONNECT_MAX bounds consecutive failures, not failures per film."""
@@ -301,6 +427,31 @@ class FileResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f"bytes 0-1/{TOTAL}", response.headers["content-range"])
         self.assertEqual(DATA[:2], body)
 
+    async def test_fragmented_header_probe_keeps_selected_file(self):
+        first, selected = _cand(key="first"), _cand(key="chosen")
+        session = {"cands": [first, selected], "sel": "chosen", "total": TOTAL}
+        send = AsyncMock(return_value=_Resp(0, end=2047, chunk=7))
+        with patch.object(proxy.reputation, "observe") as strikes, \
+                patch.object(proxy.reputation, "cooldown"):
+            response, body = await self.request(session, send, "bytes=0-255")
+        self.assertEqual(206, response.status_code)
+        self.assertEqual(DATA[:256], body)
+        send.assert_awaited_once_with(selected, "bytes=0-2047")
+        strikes.assert_not_called()
+
+    async def test_after_cache_loss_seek_and_suffix_reject_changed_length(self):
+        chosen = _cand(key="chosen")
+        for header in ("bytes=128-", "bytes=-256"):
+            session = {"cands": [chosen], "sel": "chosen", "total": TOTAL + 1}
+            req = MagicMock(method="GET", headers={"range": header})
+            with self.subTest(header=header), \
+                    patch.object(proxy, "_lookup", return_value=session), \
+                    patch.object(proxy, "_send", new=_Upstream([])), \
+                    patch.object(proxy, "PROXY_BUFFER", True), \
+                    patch.object(proxy.telemetry, "record_buffer"):
+                response = await proxy.serve("tok", req)
+                self.assertEqual(502, response.status_code)
+
     async def test_head_describes_pinned_candidate(self):
         first, selected = _cand(key="first"), _cand(key="chosen")
         async def send(candidate, _header):
@@ -335,6 +486,157 @@ class FileResponseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ForegroundReadTests(_EntryCase):
+    async def test_cold_resume_recovers_before_the_player_drains_its_next_chunk(self):
+        start = HALF
+        recovered = asyncio.Event()
+        origin = _Resp(start, fail_after=32768, chunk=8192)
+        req = MagicMock(headers={"range": f"bytes={start}-"})
+        ranges = []
+
+        async def send(cand, header):
+            ranges.append(header)
+            if len(ranges) == 1:
+                return origin
+            recovered.set()
+            return _Resp(start + 32768)
+
+        with patch.object(proxy, "_send", send), _quick_backoff(), \
+                patch.object(proxy, "PROXY_BUFFER", True), \
+                patch.object(proxy, "BUFFER_TAIL_BYTES", 0), \
+                patch.object(proxy, "_SEEK_CONFIRM_BYTES", 8192):
+            response = await proxy._serve_direct(
+                {}, [_cand()], req, "tok", source=_cand(), expected_total=TOTAL)
+            it = response.body_iterator
+            try:
+                first = await anext(it)
+                self.assertEqual(1, len(ranges))
+                second = await anext(it)
+                # Simulate downstream backpressure while the source breaks.
+                await asyncio.wait_for(recovered.wait(), 0.5)
+                self.assertEqual(DATA[start:], first + second + await _drain(it))
+            finally:
+                await it.aclose()
+        self.assertEqual([f"bytes={start}-", f"bytes={start + 32768}-{TOTAL - 1}"], ranges)
+        self.assertEqual(HALF, proxy.telemetry.record_play.call_args.kwargs["served"])
+
+    async def test_seek_queue_stops_at_the_limit_and_releases_on_disconnect(self):
+        read = []
+        slots = asyncio.BoundedSemaphore(1)
+
+        class Counted(_Resp):
+            async def aiter_raw(self):
+                async for chunk in super().aiter_raw():
+                    read.append(len(chunk))
+                    yield chunk
+
+        origin = Counted(HALF)
+        with patch.object(proxy, "_SEEK_CONFIRM_BYTES", 4096), \
+                patch.object(proxy, "BUFFER_TAIL_BYTES", 0), \
+                patch.object(proxy, "_SEEK_WINDOW_BYTES", 8192), \
+                patch.object(proxy, "_seek_slots", slots), \
+                patch.object(proxy, "_send", AsyncMock(return_value=origin)):
+            req = MagicMock(headers={"range": f"bytes={HALF}-"})
+            response = await proxy._serve_direct(
+                {}, [_cand()], req, "tok", source=_cand(), expected_total=TOTAL)
+            it = response.body_iterator
+            await anext(it)
+            await anext(it)
+            await asyncio.sleep(0.05)
+            self.assertTrue(slots.locked())
+            # Two delivered blocks, a two-block queue, one pending upstream block.
+            self.assertLessEqual(sum(read), 5 * 4096)
+            await asyncio.wait_for(it.aclose(), 1)
+        self.assertFalse(slots.locked())
+        self.assertTrue(origin.closed)
+        self.assertEqual(8192, proxy.telemetry.record_play.call_args.kwargs["served"])
+
+    async def test_index_read_does_not_trigger_or_wait_for_read_ahead(self):
+        for header in ("bytes=-131072", "bytes=131072-135167"):
+            origin = _Resp(HALF, end=TOTAL - 1 if header.startswith("bytes=-") else HALF + 4095)
+            with self.subTest(header=header), patch.object(proxy, "_seek_window") as window, \
+                    patch.object(proxy, "_send", AsyncMock(return_value=origin)):
+                req = MagicMock(headers={"range": header})
+                response = await proxy._serve_direct(
+                    {}, [_cand()], req, "tok", source=_cand(), expected_total=TOTAL)
+                await _drain(response.body_iterator)
+                window.assert_not_called()
+
+    async def test_start_yields_idle_fill_but_protects_recent_range_viewer(self):
+        idle = self.entry()
+        idle.consumers = 0
+        other = proxy._Entry("other", "", [], {}, None, TOTAL, "fast", "tt2")
+        other.head = HALF
+        paused = []
+
+        async def opening(cand, header):
+            paused.append((proxy._fill_pause(idle), proxy._fill_pause(other)))
+            return _Resp(0, chunk=TOTAL)
+
+        proxy.reputation.blocked.return_value = False
+        proxy.reputation.cooled.return_value = False
+        with patch.object(proxy, "_send", opening):
+            await proxy._select_start([_cand()], "bytes=0-", 0, None, "start")
+            await proxy._select_start([_cand()], "bytes=0-", 0, None, "warm", judge=False)
+        self.assertEqual([("foreground", ""), ("", "")], paused)
+        self.assertEqual("", proxy._fill_pause(idle))
+
+    async def test_cancel_during_cached_wait_still_records_the_stall(self):
+        e = self.entry()
+        with open(e.path, "wb"):
+            pass
+        with patch.object(proxy, "_STARVE_LOG_SECS", 0):
+            reader = asyncio.create_task(anext(proxy._consume(e, 0, None, "tok")))
+            async with asyncio.timeout(1):
+                while not e.waiting:
+                    await asyncio.sleep(0)
+            reader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await reader
+        self.assertEqual(0, e.waiting)
+        self.assertEqual(1, proxy.telemetry.record_play.call_args.kwargs["waits"]["waits"])
+
+    async def test_direct_seek_includes_wait_for_headers(self):
+        async def delayed(*args):
+            await asyncio.sleep(0.05)
+            return _Resp(HALF, end=HALF + 99)
+        req = MagicMock(headers={"range": f"bytes={HALF}-{HALF + 99}"})
+        with patch.object(proxy, "_send", delayed), patch.object(proxy, "_STARVE_LOG_SECS", 0.03):
+            response = await proxy._serve_direct(
+                {}, [_cand()], req, "tok", source=_cand(), expected_total=TOTAL)
+            self.assertEqual(DATA[HALF:HALF + 100], await _drain(response.body_iterator))
+        self.assertEqual(1, proxy.telemetry.record_play.call_args.kwargs["waits"]["waits"])
+
+    async def test_slow_write_cannot_hold_up_already_cached_playback(self):
+        entry = self.entry()
+        with open(entry.path, "wb") as f:
+            f.write(DATA[:HALF])
+        entry.avail = HALF
+        origin = _Resp(HALF, chunk=HALF)
+        started = asyncio.Event()
+        delivered = threading.Event()
+        loop = asyncio.get_running_loop()
+        real_write = proxy._write_all
+        playback_during_write = []
+
+        def busy_disk(f, data):
+            loop.call_soon_threadsafe(started.set)
+            playback_during_write.append(delivered.wait(1))
+            real_write(f, data)
+
+        with patch.object(proxy, "_write_all", busy_disk):
+            fill = asyncio.create_task(proxy._produce(
+                entry, "tok", origin, origin.aiter_raw(), [], resume=True))
+            await asyncio.wait_for(started.wait(), 2)
+            try:
+                self.assertEqual(DATA[:HALF], await _drain(
+                    proxy._consume(entry, 0, HALF - 1, "tok")))
+            finally:
+                delivered.set()
+                await fill
+        self.assertEqual([True], playback_during_write)
+        with open(entry.path, "rb") as cached:
+            self.assertEqual(DATA, cached.read())
+
     async def test_pending_seek_releases_idle_origin_then_fill_resumes(self):
         idle = self.entry()
         idle.consumers = 0

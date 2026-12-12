@@ -317,8 +317,12 @@ def _prefetch_next(entry: dict, url: str, rh: dict,
         except ValueError:
             continue
         for nxt in seq[i + 1:i + 1 + _PREFETCH]:
+            # Leave a slot for the segment a viewer actually requests. Never
+            # queue speculative work behind other streams' pending downloads.
+            if CACHE_BYTES <= 0 or len(_prefetching) >= _BUFFER_CONCURRENCY - 1:
+                return
             key = _cache_key(nxt, rh, candidate_key)
-            if key in _seg_cache or key in _prefetching:
+            if key in _prefetching or _cache_get(nxt, rh, candidate_key) is not None:
                 continue
             _prefetching.add(key)
             _spawn(_prefetch_one(nxt, rh, candidate_key))
@@ -782,17 +786,22 @@ async def _serve_resource(token: str, entry: dict, request) -> Response:
         got = 0
         length = r.headers.get("content-length") or ""
         big = length.isdigit() and int(length) > _MAX_SEG_BUF
-        if not big:
-            await _buffer_slots.acquire()
-            slot_held = True
+        # HTTPX streaming bodies are single-use. A resource without a declared
+        # length can cross the cap after we have already consumed its prefix.
+        body_iter = r.aiter_bytes()
         try:
             if not big:
-                async for chunk in r.aiter_bytes():
+                await _buffer_slots.acquire()
+                slot_held = True
+                async for chunk in body_iter:
                     chunks.append(chunk)
                     got += len(chunk)
                     if got > _MAX_SEG_BUF:
                         big = True
                         break
+        except asyncio.CancelledError:
+            await r.aclose()
+            raise
         except Exception as exc:
             await r.aclose()
             _note_seg_failure(token, entry, st, type(exc).__name__, cand)
@@ -805,7 +814,11 @@ async def _serve_resource(token: str, entry: dict, request) -> Response:
                 try:
                     for c in pre:
                         yield c
-                    async for c in resp.aiter_bytes():
+                    pre.clear()
+                    if held:
+                        _buffer_slots.release()
+                        held = False
+                    async for c in body_iter:
                         total += len(c)
                         yield c
                     if accountable_segment:

@@ -97,7 +97,6 @@ async def _lifespan(_app: FastAPI):
             ("prowlarr", prowlarr), ("easynews", easynews),
             ("tbcache", tbcache), ("anime", anime),
             ("private trackers", private_trackers), ("loop watch", loopwatch),
-            ("telemetry", telemetry),
         ):
             shutdown = getattr(module, "shutdown", None)
             if shutdown is not None:
@@ -108,6 +107,8 @@ async def _lifespan(_app: FastAPI):
             names.append("settings client")
             hooks.append(client.aclose())
         results = await asyncio.gather(*hooks, return_exceptions=True)
+        # Proxy and HLS shutdown can emit final play records.
+        await telemetry.shutdown()
         for name, result in zip(names, results):
             if isinstance(result, BaseException):
                 logger.error("shutdown: %s cleanup failed: %s", name, result,
