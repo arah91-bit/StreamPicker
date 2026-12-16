@@ -140,6 +140,22 @@ class ConfigStoreTests(unittest.TestCase):
         with open(os.environ["CONFIG_FILE"]) as f:
             self.assertNotIn("BUFFER_CACHE_GB", json.load(f)["env"])
 
+    def test_clearing_applied_values_restores_seed_and_requires_restart(self):
+        from unittest.mock import patch
+        with (patch.dict(os.environ, {"BUFFER_CACHE_GB": "120"}),
+              patch.dict(config._boot_seeds, clear=True)):
+            config.save({"BUFFER_CACHE_GB": "200", "TMDB_API_KEY": "test-override"})
+            config.apply_env()
+            config.apply_env()  # repeated initialization retains the deployment seed
+            self.assertFalse(config.restart_pending())
+            result = config.save({"BUFFER_CACHE_GB": ""})
+            self.assertTrue(result["restart_needed"])
+            self.assertEqual("200", config.running("BUFFER_CACHE_GB"))
+            self.assertEqual("120", config.pending("BUFFER_CACHE_GB"))
+            self.assertEqual("120", config.validate_pending()["BUFFER_CACHE_GB"])
+            config.clear(["TMDB_API_KEY"])
+            self.assertNotEqual("test-override", config.pending("TMDB_API_KEY"))
+
     def test_indexer_lines_joined_for_storage(self):
         config.save({"NZB_INDEXERS":
                      "abc|https://abc.example/api|k1\n"

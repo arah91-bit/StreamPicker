@@ -190,6 +190,42 @@ class CandidateBoundResourceTests(unittest.IsolatedAsyncioTestCase):
         return Request({"type": "http", "method": "GET", "path": "/",
                         "query_string": q.encode(), "headers": []})
 
+    async def test_cached_ranges_need_no_upstream_and_count_only_served_bytes(self):
+        url = "https://cdn.example/seg.ts"
+        cand = {"key": "one", "u": BASE, "rh": {"Cookie": "a"}}
+        entry = {"cands": [cand], "_hlsseqs": {"one|list": [url]}}
+        hlsproxy._cache_put(url, b"abcdef", "video/mp2t", cand["rh"], "one")
+        with (patch.object(hlsproxy._client, "send", AsyncMock(side_effect=OSError)) as send,
+              patch.object(hlsproxy, "_active", {})):
+            state = hlsproxy._st("tok", entry)
+            state["cand"] = cand
+            for value, body, span in [
+                ("1-4", b"bcde", "1-4"), ("4-", b"ef", "4-5"),
+                ("-3", b"def", "3-5"), ("5-12", b"f", "5-5"), ("6-", b"", "*")
+            ]:
+                with self.subTest(value=value):
+                    request = self.request("tok", url, "one")
+                    request.scope["headers"] = [(b"range", ("bytes=" + value).encode())]
+                    response = await hlsproxy.serve_resource("tok", entry, request)
+                    self.assertEqual(206 if body else 416, response.status_code)
+                    self.assertEqual(body, response.body)
+                    self.assertEqual(f"bytes {span}/6", response.headers["content-range"])
+                    self.assertEqual(str(len(body)), response.headers["content-length"])
+            self.assertEqual(10, state["bytes"])
+            send.assert_not_awaited()
+
+    async def test_origin_partial_response_cannot_be_cached_as_a_whole_segment(self):
+        url = "https://cdn.example/seg.ts"
+        entry = {"cands": [{"key": "one", "u": BASE}]}
+        origin = httpx.Response(206, headers={"content-range": "bytes 0-1/20"},
+                                content=b"ab")
+        with (patch.object(hlsproxy._client, "send", AsyncMock(return_value=origin)),
+              patch.object(hlsproxy, "_active", {})):
+            response = await hlsproxy.serve_resource("tok", entry, self.request("tok", url, "one"))
+            self.assertEqual(206, response.status_code)
+            self.assertEqual(b"ab", response.body)
+            self.assertIsNone(hlsproxy._cache_get(url, {}, "one"))
+
     async def test_slow_prefetch_leaves_capacity_for_playback(self):
         upcoming = ["https://cdn.example/next.ts", "https://cdn.example/last.ts"]
         now = "https://cdn.example/current.ts"

@@ -2,7 +2,7 @@
 
 The load-bearing details: Comet URLs must be standard *padded* base64 (its
 strict config check rejects urlsafe/unpadded — learned live), StremThru Torz
-must be urlsafe unpadded; apply() saves only lanes that passed their live
+must be URL-safe and padded; apply() saves only lanes that passed their live
 test and never succeeds with zero working stream sources; the dashboard home
 shows the wizard instead of an empty overview until any source exists.
 """
@@ -11,6 +11,8 @@ import asyncio
 import base64
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -26,6 +28,16 @@ def _wipe_store():
         os.unlink(os.environ["CONFIG_FILE"])
     except FileNotFoundError:
         pass
+
+
+class StartupTests(unittest.TestCase):
+    def test_production_import_order(self):
+        # pytest loads dashboard modules in a different order than uvicorn.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, CONFIG_FILE=os.path.join(tmp, "config.json"),
+                       ADDON_SECRET="test-secret")
+            subprocess.run([sys.executable, "-c", "from app.main import app"],
+                           env=env, check=True, timeout=30)
 
 
 class MintingTests(unittest.TestCase):
@@ -79,6 +91,19 @@ class NeededTests(unittest.TestCase):
         _wipe_store()
 
     def test_fresh_install_needs_the_wizard(self):
+        self.assertTrue(wizard.needed())
+
+    def test_partial_sources_do_not_hide_setup(self):
+        os.environ["JELLYFIN_URL"] = "http://library:8096"
+        os.environ["NZB_INDEXERS"] = "a|https://x/api|k"
+        self.assertTrue(wizard.needed())
+        config.save({"JELLYFIN_USERNAME": "user", "JELLYFIN_PASSWORD": "pass"})
+        self.assertFalse(wizard.needed())
+
+    def test_easynews_only_can_reach_install_links(self):
+        config.save({"EASYNEWS_USER": "user", "EASYNEWS_PASS": "pass"})
+        self.assertFalse(wizard.needed())
+        config.save({"PROXY_PLAYBACK": "0"})
         self.assertTrue(wizard.needed())
 
     def test_any_env_source_satisfies(self):
@@ -209,15 +234,40 @@ class ApplyTests(unittest.TestCase):
     def _cards(self, cards):
         return asyncio.run(wizard.apply({"cards": cards}))
 
-    def test_a_source_card_alone_succeeds_without_any_debrid(self):
+    def test_indexers_require_a_working_mount(self):
         self.outcomes["indexers"] = True
-        res = self._cards({"indexers": {"NZB_INDEXERS": "a|https://x/api|k"}})
+        cards = {"indexers": {"NZB_INDEXERS": "a|https://x/api|k"}}
+        res = self._cards(cards)
+        self.assertFalse(res["ok"])
+        self.assertIn("InfiniDysk", res["results"]["indexers"]["detail"])
+        self.assertFalse(config.stored("NZB_INDEXERS"))
+        cards["nzbdav"] = {"NZBDAV_URL": "http://dav:3000",
+                           "NZBDAV_USER": "user", "NZBDAV_PASS": "pass"}
+        res = self._cards(cards)
+        self.assertFalse(res["ok"])
+        self.assertFalse(config.stored("NZB_INDEXERS"))
+        self.outcomes["nzbdav"] = True
+        res = self._cards(cards)
         self.assertTrue(res["ok"])
-        self.assertEqual(["NZB_INDEXERS"], res["saved"])
+        self.assertFalse(wizard.needed())
         self.assertEqual("a|https://x/api|k", config.pending("NZB_INDEXERS"))
         # tested with exactly the submitted field, as a config-key override
         self.assertEqual({"NZB_INDEXERS": "a|https://x/api|k"},
                          self.tested["indexers"])
+
+    def test_saved_mount_and_fresh_indexer_complete_the_source(self):
+        config.save({"NZBDAV_URL": "http://dav:3000",
+                     "NZBDAV_USER": "user", "NZBDAV_PASS": "pass"})
+        self.outcomes["indexers"] = True
+        res = self._cards({"indexers": {"NZB_INDEXERS": "a|https://x/api|k"}})
+        self.assertEqual(["NZB_INDEXERS"], res["saved"])
+
+    def test_working_debrid_can_finish_without_an_incomplete_usenet_lane(self):
+        self.outcomes["indexers"] = True
+        res = self._apply(cards={"indexers": {"NZB_INDEXERS": "a|https://x/api|k"}})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["results"]["indexers"]["ok"])
+        self.assertNotIn("NZB_INDEXERS", res["saved"])
 
     def test_metadata_only_configures_no_stream_source(self):
         self.outcomes["tmdb"] = True
@@ -242,7 +292,9 @@ class ApplyTests(unittest.TestCase):
         # tested as a bare manifest URL, not the form-only __name
         self.assertEqual({"url": "https://a.example/manifest.json"},
                          self.tested["addon"])
+        self._cards({"addon": {"__name": "My Addon", "url": "https://a.example/manifest.json/"}})
         stored = json.loads(config.pending("EXTRA_ADDONS"))
+        self.assertEqual(1, len(stored))
         self.assertEqual("My Addon", stored[0]["name"])
         self.assertIn("a.example", stored[0]["url"])
 

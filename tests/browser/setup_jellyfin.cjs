@@ -13,6 +13,8 @@ const assert = require('node:assert/strict');
   await page.getByRole('button',{name:'Create account'}).click();
   await page.getByRole('button',{name:'Continue to dashboard'}).click();
   const card=page.locator('.card[data-card=jellyfin]');
+  if (!await page.locator('#publicurl').inputValue())
+   await page.locator('#publicurl').fill(new URL(process.argv[2]).origin);
   await card.locator('.swi').check();
   await card.locator('[data-key=JELLYFIN_URL]').fill(process.argv[3]+'/missing');
   await card.locator('[data-key=JELLYFIN_USERNAME]').fill('fixture');

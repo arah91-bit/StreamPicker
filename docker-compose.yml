@@ -1,13 +1,8 @@
 # Standalone deployment of the stream-picker addon — this file, a .env, and one
 # generated encryption-key file are the entire install; the image is prebuilt.
 #
-#   mkdir stream-picker && cd stream-picker
-#   curl -O  https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/docker-compose.yml
-#   curl -o .env https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/.env.example
-#   install -d -m 700 secrets && openssl rand -out secrets/stream-picker-config.key 32
-#   chmod 400 secrets/stream-picker-config.key
-#   # edit .env: set ADDON_SECRET (openssl rand -hex 24) and ADDON_PUBLIC_URL
-#   docker compose up -d
+# First install with automatic secret generation and dashboard instructions
+# https://github.com/arah91-bit/StreamPicker/wiki/Setup-guide
 #
 # First run: open http://<host>:8011/ and create the dashboard
 # username/password used from then on.

@@ -234,7 +234,7 @@ document.querySelectorAll('.ixeditor').forEach(ed=>{
 });
 """
 
-_JS = """
+_JS = uitheme.RESTART_JS + """
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const CAP={
  cache:"Streams are pulled through the addon and read ahead onto local NVMe. "+
@@ -335,15 +335,18 @@ async function doSave(){
    if(el.dataset.secret){el.dataset.init='';el.placeholder='kept · just saved';el.value='';}
    else el.dataset.init=ctlValue(el);});
   $$('.savebar').forEach(b=>b.dataset.restart=res.restart_needed?'1':'0');
- }catch(e){$$('.savebar .err').forEach(el=>el.textContent=
-  'Not saved: '+e.message+'. Check the values and persistent storage, then retry; inspect container logs if it continues.');}
- saves.forEach(b=>b.disabled=false);refreshBar();
+ }catch(e){
+  $$('.savebar .err').forEach(el=>el.textContent=
+   'Not saved: '+e.message+'. Check the values and persistent storage, then retry.');
+  return;
+ }finally{saves.forEach(b=>b.disabled=false);}
+ refreshBar();
 }
 $$('.savebar .savebtn').forEach(b=>b.addEventListener('click',doSave));
 
 async function doRestart(){
  let playing=0,before;
- try{before=await(await fetch('/api/settings/status.json',{cache:'no-store'})).json();playing=before.playing}
+ try{before=await bootStatus();playing=before.playing}
  catch(e){$$('.savebar .err').forEach(el=>el.textContent='Cannot check restart status. Check the connection and retry.');return;}
  const q=playing>0
   ?`${playing} stream${playing>1?'s':''} playing right now will be cut off. Restart anyway?`
@@ -352,17 +355,16 @@ async function doRestart(){
  $$('.savebar .restartbtn').forEach(b=>b.disabled=true);
  $$('.savebar .msg').forEach(m=>m.textContent='Restarting…');
  try{await post('/api/settings/restart')}catch(e){
+  refreshBar();
   $$('.savebar .err').forEach(el=>el.textContent='Restart failed: '+e.message+' Fix the settings and retry.');
-  $$('.savebar .restartbtn').forEach(b=>b.disabled=false);refreshBar();return;}
+  $$('.savebar .restartbtn').forEach(b=>b.disabled=false);return;}
  const t0=Date.now();
  (async function poll(){
   if(Date.now()-t0>45000){$$('.savebar .msg').forEach(m=>m.textContent=
    'Restart was not confirmed — check the container logs and retry.');
    $$('.savebar .restartbtn').forEach(b=>b.disabled=false);return;}
   await new Promise(r=>setTimeout(r,1200));
-  try{const r=await fetch('/health/ready',{cache:'no-store'});
-   if(r.ok){const status=await(await fetch('/api/settings/status.json',{cache:'no-store'})).json();
-    if(status.boot_id!==before.boot_id&&!status.restart_pending)return location.reload();}}catch(e){}
+  try{if(await restartApplied(before))return location.reload();}catch(e){}
   poll();})();
 }
 $$('.savebar .restartbtn').forEach(b=>b.addEventListener('click',doRestart));

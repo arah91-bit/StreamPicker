@@ -401,7 +401,12 @@ class PrefetchCacheRegressionTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(
                     proxy, "_fire_prefetch", new=mock.AsyncMock()) as fired:
             for _ in range(3):
-                hlsproxy._note_segment("tok", entry, st, 1024)
+                hlsproxy._note_segment("tok", entry, st, 1, "movie.ts",
+                                       {"Content-Range": "bytes 0-0/4096"})
+            self.assertFalse(st["credited"])
+            for start in (1024, 2048):
+                hlsproxy._note_segment("tok", entry, st, 1024, "movie.ts",
+                                       {"Content-Range": f"bytes {start}-{start+1023}/4096"})
             await asyncio.sleep(0)
             self.assertTrue(entry.get("nextfetched"))
             # No caps on the session: a stock player, ranked as before.

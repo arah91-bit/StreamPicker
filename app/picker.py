@@ -881,6 +881,10 @@ def _apply_probe_evidence(s: dict, r, runtime: float) -> bool:
     _apply_probe_quality(s, r, runtime)
     assessment = _assess_stream_identity(
         s, getattr(r, "media_secs", 0.0) or None, record=True)
+    # The first pass through _usable may only have had a filename. Recheck
+    # before counting this probe as a success or sharing it with another pick.
+    if not _audio_ok(s):
+        return False
     accepted = _identity_leader(s)
     if accepted:
         # A verified pack is reusable evidence, not a reusable episode URL.
@@ -1410,11 +1414,9 @@ def _clean_level(s: dict) -> int:
 
 
 # ── audio-language gate ──────────────────────────────────────────────────────
-# A stream should carry English and/or the title's original-language audio. A
-# release that provably carries *neither* (e.g. an English film with only an
-# Italian dub) is demoted below every acceptable one — never removed, since audio
-# detection is best-effort, so it still surfaces as a last resort. The acceptable
-# set ({en, original}) is resolved once per request via TMDB and held here.
+# Reject a proven mismatch with English and the title's original language.
+# Keep unknown audio eligible behind confirmed matches. The acceptable set
+# ({en, original}) is resolved once per request via TMDB and held here.
 AUDIO_GATE = _env_bool("AUDIO_GATE")
 _accept_langs: ContextVar[frozenset | None] = ContextVar("accept_langs", default=None)
 _original_lang_known: ContextVar[bool] = ContextVar("original_lang_known", default=True)
@@ -1519,7 +1521,10 @@ def _audio_ok(s: dict) -> int:
     langs, multi = _audio_langs(s)
     if langs & accept:
         return 2
-    if not langs or multi:
+    # A MULTI label can omit languages. Even a measured list is incomplete
+    # when ffprobe found a track with an unknown language ("").
+    measured = s.get("_audio_langs") or ()
+    if not langs or "" in measured or (multi and not measured):
         return 1
     # When TMDB could not tell us the original language, explicit non-English
     # may itself be the original; demote it below confirmed English, do not drop.
@@ -1993,8 +1998,12 @@ def _assemble(verified: list[tuple[dict, probe.ProbeResult | None]],
         # confirmed can still turn up.
         out[_TRANSPORT_OK_KEY] = True
         proven.append(out)
-    rest = _twins_first(vset, proven + [_ingested_stream(s) for s in leftovers
-                                        if s.get("url") not in vurls])
+    # Only a probe can change the audio verdict since the pool was filtered.
+    # Avoid parsing every unprobed filename again on the response path.
+    rest = _twins_first(vset, proven + [
+        _ingested_stream(s) for s in leftovers
+        if s.get("url") not in vurls and (not s.get("_audio_langs") or _audio_ok(s))
+    ])
     streams += rest[:15]
     if fallback:
         streams.append(fallback)
@@ -2062,6 +2071,10 @@ def invalidate(media_id: str) -> None:
     if not media_id:
         return
     suffix = f":{media_id}"
+    # The slow picker also inherits copies of fast probes. A rejected
+    # leader must not come back through that second cache.
+    for k in [k for k in _fast_verified if k.endswith(suffix)]:
+        _fast_verified.pop(k, None)
     for k in [k for k in _cache if k.endswith(suffix)]:
         hit = _cache.pop(k, None)
         if hit:
@@ -2287,7 +2300,7 @@ async def _cached_pick(key: str, media: str, media_id: str, profile: dict,
         sources.invalidate(media, media_id)
         return None
     if not _apply_probe_evidence(top, passed[0][1], runtime):
-        logger.info(f"cache leader lost identity eligibility for {key}; repicking")
+        logger.info(f"cache leader lost playback eligibility for {key}; repicking")
         invalidate(media_id)
         sources.invalidate(media, media_id)
         return None

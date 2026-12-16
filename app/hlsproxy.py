@@ -395,17 +395,29 @@ def _arm_reject_timer(token: str, entry: dict, st: dict) -> None:
     _spawn(_fire())
 
 
-def _note_segment(token: str, entry: dict, st: dict, size: int) -> None:
+def _note_segment(token: str, entry: dict, st: dict, size: int,
+                  url: str, headers: dict) -> None:
     now = time.monotonic()
     if st.get("flushed"):                  # resumed after a flush: a new play
         st.update({"segs": 0, "bytes": 0, "t0": now, "flushed": False,
-                   "credited": False})
+                   "credited": False, "starts": []})
     if not st["t0"]:
         st["t0"] = now
     st["segs"] += 1
     st["bytes"] += size
     st["last"] = now
-    if st["segs"] == 3 and not st["credited"]:
+    if st["credited"]:
+        return
+    # Retries of one span are not playback progress. Byte-range playlists
+    # can use one URL for every segment, so include the resolved offset.
+    content_range = _CONTENT_RANGE_RE.fullmatch(headers.get("Content-Range", "").strip())
+    offset = int(content_range[1]) if content_range else 0
+    starts = st.setdefault("starts", [])
+    marker = (hash(url), offset)
+    if marker in starts:
+        return
+    starts.append(marker)
+    if len(starts) == 3:
         st["credited"] = True
         # A series episode is really playing over HLS: prep the next episode
         # exactly like the byte-range path does after its start gate. Lazy
@@ -545,6 +557,8 @@ def _range_ok(resp, requested: str | None) -> bool:
 
 
 def _range_request_valid(requested: str) -> bool:
+    if len(requested) > 128:
+        return False
     explicit = _RANGE_RE.fullmatch(requested.strip())
     if explicit:
         return not explicit.group(2) or int(explicit.group(2)) >= int(explicit.group(1))
@@ -734,14 +748,27 @@ async def _serve_resource(token: str, entry: dict, request) -> Response:
         media_segment and (not candidate_key
                            or candidate_key == _cand_key(st.get("cand") or {})))
 
-    if not rng:
-        hit = _cache_get(url, rh, candidate_key)
-        if hit is not None:
-            body, ct = hit
-            if accountable_segment:
-                _note_segment(token, entry, st, len(body))
-                _prefetch_next(entry, url, rh, candidate_key)
-            return Response(body, media_type=ct)
+    # Only complete bodies enter this cache. Look up the original request
+    # headers before adding Range, keeping credentials and candidates isolated.
+    hit = _cache_get(url, rh, candidate_key)
+    if hit is not None:
+        body, ct = hit
+        headers = {"Accept-Ranges": "bytes"}
+        if rng:
+            total = len(body)
+            first, last = rng.strip()[6:].split("-")
+            start = int(first) if first else max(0, total - int(last))
+            if start >= total:
+                headers["Content-Range"] = f"bytes */{total}"
+                return Response(status_code=416, headers=headers)
+            end = min(int(last), total - 1) if first and last else total - 1
+            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+            body = body[start:end + 1]
+        if accountable_segment:
+            _note_segment(token, entry, st, len(body), url, headers)
+            _prefetch_next(entry, url, rh, candidate_key)
+        return Response(body, status_code=206 if rng else 200, media_type=ct,
+                        headers=headers)
 
     if rng:
         rh["Range"] = rng
@@ -822,7 +849,7 @@ async def _serve_resource(token: str, entry: dict, request) -> Response:
                         total += len(c)
                         yield c
                     if accountable_segment:
-                        _note_segment(token, entry, st, total)
+                        _note_segment(token, entry, st, total, url, headers)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -846,8 +873,8 @@ async def _serve_resource(token: str, entry: dict, request) -> Response:
                 token, entry, st, body.decode("utf-8", errors="replace"),
                 str(r.url), cand)
         if accountable_segment:
-            _note_segment(token, entry, st, len(body))
-        if not rng:
+            _note_segment(token, entry, st, len(body), url, headers)
+        if not rng and r.status_code == 200:
             _cache_put(url, body, ct, rh, candidate_key)
             if accountable_segment:
                 _prefetch_next(entry, url, rh, candidate_key)

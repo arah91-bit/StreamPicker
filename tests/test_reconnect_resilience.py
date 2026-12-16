@@ -31,6 +31,10 @@ DATA = b"\x1aE\xdf\xa3" + DATA[4:]
 
 
 class _Resp:
+    @property
+    def is_closed(self):
+        return self.closed
+
     """A 206 from `start` that streams DATA, dropping after `fail_after` bytes."""
 
     def __init__(self, start: int, *, fail_after: int | None = None,
@@ -438,6 +442,58 @@ class FileResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(DATA[:256], body)
         send.assert_awaited_once_with(selected, "bytes=0-2047")
         strikes.assert_not_called()
+
+    async def test_head_and_short_open_skip_the_same_cooled_pin(self):
+        old = _cand(key="old")
+        backup = _cand(key="new", sig="file:" + "b" * 64, cid="url:b")
+        session = {"cands": [old, backup], "sel": "old", "total": TOTAL}
+        async def send(cand, header):
+            response = _Resp(0, end=int(header.split("-")[1]))
+            if cand is backup:
+                response.headers["content-range"] = response.headers["content-range"].replace(
+                    f"/{TOTAL}", f"/{TOTAL + 100}")
+            return response
+
+        with patch.object(proxy.reputation, "cooled", side_effect=lambda s: s == old["sig"]):
+            head, _ = await self.request(session, send, method="HEAD")
+            response, body = await self.request(session, send, "bytes=0-1")
+        self.assertEqual(str(TOTAL + 100), head.headers["content-length"])
+        self.assertEqual(f"bytes 0-1/{TOTAL + 100}", response.headers["content-range"])
+        self.assertEqual(DATA[:2], body)
+        self.assertEqual("new", session["sel"])
+
+    async def test_disconnect_before_first_body_closes_upstream(self):
+        session = {"cands": [_cand(key="chosen")]}
+        upstream = _Resp(0)
+        with (patch.object(proxy, "_lookup", return_value=session),
+              patch.object(proxy, "_send", AsyncMock(return_value=upstream)),
+              patch.object(proxy, "PROXY_BUFFER", False),
+              patch.object(proxy, "_persist"), patch.object(proxy, "_schedule_prefetch")):
+            response = await proxy.serve("fixture", MagicMock(method="GET", headers={"range": "bytes=0-"}))
+            with self.assertRaises(ConnectionResetError):
+                await response.stream_response(AsyncMock(side_effect=ConnectionResetError))
+            self.assertTrue(upstream.closed)
+
+    async def test_disconnect_during_first_send_releases_direct_reader(self):
+        cand = _cand(key="chosen")
+        session = {"cands": [cand]}
+        upstream = _Resp(0)
+
+        async def disconnect(message):
+            if message.get("body"):
+                raise ConnectionResetError
+
+        with (patch.object(proxy, "_lookup", return_value=session),
+              patch.object(proxy, "_send", AsyncMock(return_value=upstream)),
+              patch.object(proxy, "PROXY_BUFFER", False),
+              patch.object(proxy, "_persist"), patch.object(proxy, "_schedule_prefetch"),
+              patch.object(proxy, "_arm_reject_timer"),
+              patch.object(proxy.telemetry, "record_play")):
+            response = await proxy.serve("fixture", MagicMock(method="GET", headers={"range": "bytes=0-"}))
+            with self.assertRaises(ConnectionResetError):
+                await response.stream_response(disconnect)
+            self.assertTrue(upstream.closed)
+            self.assertEqual(1, session["_playfail"][cand["cid"]]["false_starts"])
 
     async def test_after_cache_loss_seek_and_suffix_reject_changed_length(self):
         chosen = _cand(key="chosen")

@@ -36,7 +36,7 @@ schemes come free from the tokens — never hardcode a hex.
 import html
 
 __all__ = [
-    "BASE_CSS", "NAV", "esc", "icon", "page", "shell", "pagehead", "section",
+    "BASE_CSS", "RESTART_JS", "NAV", "esc", "icon", "page", "shell", "pagehead", "section",
     "copybtn", "badge", "status_dot", "meter", "kv", "tile", "empty",
 ]
 
@@ -56,6 +56,23 @@ NAV = [
 def esc(x) -> str:
     return html.escape(str(x), quote=True)
 
+
+RESTART_JS = """
+async function bootStatus(){
+ const response=await fetch('/api/settings/status.json',{cache:'no-store'});
+ if(!response.ok)throw new Error('Cannot check restart status.');
+ const status=await response.json();
+ if(typeof status.boot_id!=='string'||!status.boot_id)
+  throw new Error('Missing restart status.');
+ return status;
+}
+async function restartApplied(before){
+ const health=await fetch('/health/ready',{cache:'no-store'});
+ if(!health.ok)return false;
+ const after=await bootStatus();
+ return after.boot_id!==before.boot_id && after.restart_pending===false;
+}
+"""
 
 BASE_CSS = """
 /* ── Signal Room · tokens ─────────────────────────────────────────────── */
@@ -244,6 +261,7 @@ background:var(--accent-soft);border-radius:var(--r-s);padding:12px 14px;font-si
 .callout.bad{border-left-color:var(--bad);background:var(--bad-soft)}
 
 /* ── buttons ──────────────────────────────────────────────────────────── */
+.btn[hidden]{display:none}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;
 font:600 13.5px var(--sans);color:var(--accent-ink);background:var(--accent);
 border:1px solid transparent;border-radius:var(--r-s);padding:9px 18px;

@@ -40,6 +40,7 @@ from contextlib import aclosing
 from urllib.parse import urlsplit
 
 import httpx
+from anyio import CancelScope
 from starlette.responses import Response, StreamingResponse
 
 from app import (cfsolver, content_identity, decode_health, display_caps,
@@ -730,6 +731,14 @@ def _opening_candidates(session: dict, cands: list[dict]) -> list[dict]:
     return eligible
 
 
+def _available_starts(cands: list[dict]) -> list[dict]:
+    """Apply the same release filters to HEAD, cache reuse and GET.
+    A cooled source is still preferable to no playable copy at all."""
+    eligible = [c for c in cands if not reputation.blocked(c.get("sig") or "")
+                and not _candidate_rejected(c)]
+    return [c for c in eligible if not reputation.cooled(c.get("sig") or "")] or eligible
+
+
 def _content_range(resp) -> tuple[int, int, int | None] | None:
     m = _CONTENT_RANGE_RE.fullmatch((resp.headers.get("content-range") or "").strip())
     if not m:
@@ -925,13 +934,7 @@ async def _head(entry: dict) -> Response:
             "Content-Length": str(e.total)})
     # Otherwise probe — but through the same filter _select_start uses, so the
     # candidate we describe is the candidate it would pick.
-    available = [c for c in _opening_candidates(entry, entry["cands"])
-                 if not reputation.blocked(c.get("sig") or "")
-                 and not _candidate_rejected(c)]
-    if available and not all(reputation.cooled(c.get("sig") or "")
-                             for c in available):
-        available = [c for c in available
-                     if not reputation.cooled(c.get("sig") or "")]
+    available = _available_starts(_opening_candidates(entry, entry["cands"]))
     selected = _selected_candidate(entry, entry["cands"])
     if selected not in available:
         selected = None
@@ -975,15 +978,9 @@ async def _select_start(cands: list[dict], range_header: str | None,
     # HTTP chunk boundaries say nothing about container header size. Collect
     # the entire bounded sniff sample even on a two-byte player probe.
     sample_bytes = EVAL_BYTES if eval_full else min(2048, end - offset + 1)
-    # Skip releases in short-term cooldown (one just delivered badly) so 'hit
-    # play again' lands on the next source — unless they're ALL cooled, in which
-    # case serve the best of them rather than nothing.
-    cands = [c for c in cands
-             if not reputation.blocked(c.get("sig") or "")
-             and not _candidate_rejected(c)]
+    cands = _available_starts(cands)
     if not cands:
         return None
-    skip_cooled = not all(reputation.cooled(c.get("sig") or "") for c in cands)
 
     def _bad(c, reason, node="", extreme=False, detail=""):
         if not judge:
@@ -1180,12 +1177,7 @@ async def _select_start(cands: list[dict], range_header: str | None,
     # Pass 1: prefer a file container (MKV/MP4/…). Transport-stream sources that
     # otherwise pass are held back — real video, but our players can't demux them.
     deferred: list[tuple[int, dict]] = []
-    order: list[tuple[int, dict]] = []
-    for idx, c in enumerate(cands):
-        if skip_cooled and reputation.cooled(c.get("sig") or ""):
-            logger.info(f"proxy start: cand {idx} in cooldown, skipping")
-            continue
-        order.append((idx, c))
+    order = list(enumerate(cands))
 
     async def _race():
         """Judge `order` best-ranked first, starting a staggerable backup beside
@@ -1734,9 +1726,6 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                 if spliced:
                     continue                     # read on from the twin node
                 break                            # clean EOF
-            except asyncio.CancelledError:
-                reason = "client_gone"
-                raise
             except Exception as e:
                 # 1) Same-source reconnect — recovers a dropped TCP to a node
                 #    that's still healthy (transient blip). Attempts are spaced
@@ -1783,6 +1772,9 @@ async def _body(entry, idx, cand, resp, it, prebuf, offset, end, ttfb, token, ne
                         continue
                 reason = "upstream_dead"
                 break
+    except (asyncio.CancelledError, GeneratorExit):
+        reason = "client_gone"
+        raise
     finally:
         _release_direct(cache_id, token)
         try:
@@ -2939,13 +2931,7 @@ async def _get_or_start_entry_once(token: str, session: dict, cands: list,
     cands = _opening_candidates(session, cands)
     if not cands:
         return None
-    available = [c for c in cands
-                 if not reputation.blocked(c.get("sig") or "")
-                 and not _candidate_rejected(c)]
-    skip_cooled = bool(available) and not all(
-        reputation.cooled(c.get("sig") or "") for c in available)
-    reusable_ids = [_cache_id(c) for c in available
-                    if not (skip_cooled and reputation.cooled(c.get("sig") or ""))]
+    reusable_ids = [_cache_id(c) for c in _available_starts(cands)]
     async with _entries_start_lock:
         sticky = session.get("bufcid") or session.get("bufsig")
         cache_ids = ([sticky] if sticky in reusable_ids else []) + reusable_ids
@@ -3173,7 +3159,7 @@ async def _consume(e: _Entry, offset: int, end: int | None, token: str):
                 if timed_out:
                     reason = "stall_timeout"
                     break
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
         reason = "client_gone"
         raise
     finally:
@@ -3512,7 +3498,7 @@ async def _serve_direct(session: dict, cands: list, request, token: str,
                         reconnects=reconnects, reason=reason, session=token,
                         net={**telemetry.netinfo(resp), "via": "seek" if seek else "direct"},
                         waits=waitlog.summary())
-            return StreamingResponse(gen(), status_code=resp.status_code,
+            return _PlaybackResponse(gen(), upstream=resp, status_code=resp.status_code,
                                      headers=_fwd_headers(resp))
         telemetry.record_buffer(
             "direct_error", sig=c.get("sig", ""),
@@ -3712,7 +3698,7 @@ async def _serve_buffered(token: str, session: dict, cands: list, offset: int,
             return await _serve_direct(session, e.cands, request, token,
                                        source=e.source, expected_total=e.total)
     status, headers = _cache_headers(e, offset, end, had_range)
-    return StreamingResponse(_consume(e, offset, end, token),
+    return _PlaybackResponse(_consume(e, offset, end, token),
                              status_code=status, headers=headers)
 
 
@@ -3895,6 +3881,28 @@ async def _warm(token: str, session: dict) -> None:
         _warming.discard(token)
 
 
+class _PlaybackResponse(StreamingResponse):
+    def __init__(self, content, *, upstream=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self._upstream = upstream
+
+    async def stream_response(self, send):
+        # A disconnect can interrupt Starlette's send while our generator
+        # is suspended at a yield. Close it here, before a TV can reconnect,
+        # rather than waiting for GC to release the reader and upstream.
+        try:
+            await super().stream_response(send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    # If sending the headers failed, the generator never
+                    # started, so its finally block cannot release the socket.
+                    if self._upstream is not None and not self._upstream.is_closed:
+                        await self._upstream.aclose()
+
+
 async def serve(token: str, request) -> Response:
     entry = _lookup(token)
     if entry is None:
@@ -3945,7 +3953,7 @@ async def serve(token: str, request) -> Response:
                     return tail
                 if cached.avail >= cached.total:
                     status, headers = _cache_headers(cached, start, None, True)
-                    return StreamingResponse(_consume(cached, start, None, token),
+                    return _PlaybackResponse(_consume(cached, start, None, token),
                                              status_code=status, headers=headers)
             return await _serve_direct(entry, cached.cands, request, token,
                                        source=cached.source,
@@ -3981,7 +3989,7 @@ async def serve(token: str, request) -> Response:
         probe_range = "bytes=0-2047" if short_open else range_header
         opening = _opening_candidates(entry, cands)
         selected = _selected_candidate(entry, cands)
-        if short_open and selected is not None and selected in opening:
+        if short_open and selected is not None and selected in _available_starts(opening):
             opening = [selected]
         sel = await _select_start(opening, probe_range, offset,
                                   2047 if short_open else end, token)
@@ -4036,4 +4044,4 @@ async def serve(token: str, request) -> Response:
     status = resp.status_code
     gen = _body(playback, idx, cand, resp, it, prebuf, offset, end, ttfb, token, net,
                 waitlog=waitlog)
-    return StreamingResponse(gen, status_code=status, headers=headers)
+    return _PlaybackResponse(gen, upstream=resp, status_code=status, headers=headers)

@@ -272,11 +272,6 @@ async def _run(key: tuple, base: str, media: str, media_id: str,
             r.raise_for_status()
             streams = r.json().get("streams") or []
             state = "ok" if streams else "empty"
-    except asyncio.CancelledError:
-        state = "cancelled"
-        _outcomes[key] = {"state": state, "detail": "task-cancelled",
-                          "finished_at": time.monotonic()}
-        raise
     except Exception as e:
         status = getattr(getattr(e, "response", None), "status_code", None)
         detail = f" HTTP {status}" if status else ""
@@ -284,10 +279,6 @@ async def _run(key: tuple, base: str, media: str, media_id: str,
         streams = []
         state = "failed"
         detail = f"{type(e).__name__}{detail}"
-    finally:
-        # Cancellation during shutdown must not leave a dead task in the
-        # registry if this event loop is kept alive by a test/reloader.
-        _inflight.pop(key, None)
     assert streams is not None
     if source in EXTRAS:
         streams = [stream for stream in streams
@@ -369,10 +360,20 @@ def _task(source: str, media: str, media_id: str) -> asyncio.Task | None:
     if hit and _fresh(hit):
         return None
     task = _inflight.get(key)
-    if task is None:
+    if task is None or task.done():
+        def retire(finished: asyncio.Task) -> None:
+            # Keep the search registered through enrichment and cache publication.
+            # A done callback also covers cancellation before _run starts.
+            if _inflight.get(key) is finished:
+                _inflight.pop(key)
+                if finished.cancelled():
+                    _outcomes[key] = {"state": "cancelled", "detail": "task-cancelled",
+                                      "finished_at": time.monotonic()}
+
         task = asyncio.create_task(
             _run(key, base, media, media_id, _REQ_TIMEOUT.get(source, 0.0)))
         _inflight[key] = task
+        task.add_done_callback(retire)
     return task
 
 

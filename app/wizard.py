@@ -14,7 +14,7 @@ Two shapes get special handling:
       - Comet: standard *padded* base64 of a minimal config (Comet's strict
         config check rejects urlsafe/unpadded); omitted fields take Comet's
         defaults, cachedOnly stays true.
-      - StremThru Torz: urlsafe unpadded base64 of {indexers,stores,cached}.
+      - StremThru Torz: URL-safe padded base64 of {indexers,stores,cached}.
     Both minted URLs are lane-tested (real streams for a universally-cached
     title) before being saved, so a typo'd key fails visibly.
 
@@ -24,11 +24,10 @@ Two shapes get special handling:
     exception is the custom-addon card, whose manifest URL is tested as a bare
     addon and stored into the EXTRA_ADDONS JSON list.
 
-Setup succeeds when at least one *stream source* came up (a debrid lane, usenet
-indexers, a Jellyfin library, MediaFusion, or another addon); metadata and
-automation help but don't play anything on their own. The public-URL card is
-save-only and deliberately setup-agnostic — reverse proxy, tunnel, or LAN — as
-there is no honest way to verify an external address from inside the server.
+Setup requires a working source such as debrid, Usenet with a mount, Jellyfin,
+MediaFusion or another addon. Metadata and automation alone cannot play video.
+The player address test checks reachability from the container.
+The operator should also test the link from the player.
 
 The debrid/Comet/StremThru defaults point at the public deployments so a
 docker-compose-only install works with zero self-hosted extras; self-hosters
@@ -68,11 +67,18 @@ DEBRIDS = [
 ]
 _ST_CODE = {sid: code for sid, _, code, _ in DEBRIDS}
 
-# A source of streams, from any lane. While none is configured the dashboard
-# home shows the wizard instead of an empty overview, and apply() will not
-# report success — a config with only metadata/automation plays nothing.
-_SOURCE_KEYS = ("FAST_BASE_URL", "STREMTHRU_BASE_URL", "MEDIAFUSION_BASE_URL",
-                "NZB_INDEXERS", "EXTRA_ADDONS", "JELLYFIN_URL")
+# Each group is a complete route to playback. A Newznab endpoint by
+# itself only finds releases, and a Jellyfin URL alone cannot log in.
+_MOUNT = ("NZBDAV_URL", "NZBDAV_USER", "NZBDAV_PASS")
+_SOURCE_GROUPS = (
+    ("PUBLIC_TRACKERS_ENABLED", ("FAST_BASE_URL",)),
+    ("PUBLIC_TRACKERS_ENABLED", ("STREMTHRU_BASE_URL",)),
+    ("PUBLIC_TRACKERS_ENABLED", ("MEDIAFUSION_BASE_URL",)),
+    ("USENET_ENABLED", ("NZB_INDEXERS", *_MOUNT)),
+    ("JELLYFIN_ENABLED", ("JELLYFIN_URL", "JELLYFIN_USERNAME", "JELLYFIN_PASSWORD")),
+    ("EASYNEWS_SOURCE", ("EASYNEWS_USER", "EASYNEWS_PASS")),
+)
+_SOURCE_KEYS = ("EXTRA_ADDONS", *(k for _, group in _SOURCE_GROUPS for k in group))
 
 
 def _f(key: str, label: str, kind: str = "text", placeholder: str = "") -> dict:
@@ -159,10 +165,37 @@ ALL_CARDS = SOURCE_CARDS + HELPER_CARDS + META_CARDS
 CARD_BY_ID = {c["id"]: c for c in ALL_CARDS}
 
 
+def _has_source(settings: dict, submitted: dict | None = None) -> bool:
+    """A new setup must complete at least one source it just checked."""
+    def enabled(key):
+        return settings.get(key, "1") == "1"
+
+    if ((submitted is None or "EXTRA_ADDONS" in submitted)
+            and settings.get("EXTRA_ADDONS")
+            and (enabled("PUBLIC_TRACKERS_ENABLED") or enabled("HTTPS_STREAMS_ENABLED"))):
+        return True
+    for switch, keys in _SOURCE_GROUPS:
+        if submitted is not None and not any(key in submitted for key in keys):
+            continue
+        if switch == "EASYNEWS_SOURCE" and not enabled("HTTPS_STREAMS_ENABLED"):
+            continue
+        if switch in ("USENET_ENABLED", "EASYNEWS_SOURCE") and not enabled("PROXY_PLAYBACK"):
+            continue
+        if enabled(switch) and all(settings.get(key, "").strip() for key in keys):
+            return True
+    return False
+
+
 def needed() -> bool:
-    return not any((os.environ.get(k) or "").strip()
-                   or (config.pending(k) or "").strip()
-                   for k in _SOURCE_KEYS)
+    from app import private_trackers
+    if private_trackers.enabled():
+        return False
+    try:
+        return not _has_source(config.validate_pending())
+    except ValueError:
+        # Keep the dashboard accessible if a hand edit broke the pending
+        # configuration. Readiness and the restart endpoint report the error.
+        return False
 
 
 def comet_url(debrids: list[tuple[str, str]], base: str = COMET_PUBLIC) -> str:
@@ -302,9 +335,10 @@ def _merge_addon(name: str, url: str) -> str:
             existing = [it for it in loaded if isinstance(it, dict)]
         except ValueError:
             existing = []
-    url = url.strip()
-    existing = [it for it in existing
-                if str(it.get("url", "")).strip() != url]
+    # The stored URL loses its manifest suffix during validation. Apply the
+    # same normalization here so "Edit and retry" cannot append duplicates.
+    url = url.strip().rstrip("/").removesuffix("/manifest.json").rstrip("/")
+    existing = [it for it in existing if it.get("url") != url]
     existing.append({"name": name.strip() or url, "url": url})
     return json.dumps(existing, separators=(",", ":"))
 
@@ -372,8 +406,15 @@ async def apply(body: dict) -> dict:
         if results["stremthru"]["ok"]:
             values["STREMTHRU_BASE_URL"] = torz
 
-    # Nothing playable => save nothing; the user must add a real stream source.
-    if not any(k in values for k in _SOURCE_KEYS):
+    settings = config.validate_pending()
+    settings.update(values)
+    if "NZB_INDEXERS" in values and (
+            not all(settings.get(key) for key in _MOUNT)
+            or ("nzbdav" in results and not results["nzbdav"]["ok"])):
+        results["indexers"] = {
+            "ok": False, "detail": "Connect InfiniDysk below to play Usenet results."}
+        values.pop("NZB_INDEXERS")
+    if not _has_source(settings, values):
         return {"ok": False, "results": results, "saved": []}
 
     if public:
@@ -389,6 +430,8 @@ _CSS = """
 /* page-specific layout — tokens & common components live in uitheme.BASE_CSS */
 body{padding-bottom:160px}
 .blurb{color:var(--mut);font-size:13px;margin:-6px 0 12px;max-width:62ch}
+.cards{grid-template-columns:repeat(auto-fill,minmax(min(310px,100%),1fr))}
+.cards .card.on[data-card="indexers"],.cards .card:only-child{grid-column:1/-1}
 .cards .card{padding:15px 16px;transition:border-color .15s,box-shadow .15s}
 .cards .card.on{border-color:var(--accent);
 box-shadow:0 0 0 1px var(--accent),var(--shadow)}
@@ -413,7 +456,7 @@ details.acc .card{margin-top:10px;padding:2px 16px 8px}
 .gobar{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;
 display:flex;flex-direction:column;gap:8px;background:var(--card);
 border:1px solid var(--line);border-radius:14px;padding:12px 18px;
-box-shadow:var(--shadow2);z-index:50;min-width:340px;max-width:92vw}
+box-shadow:var(--shadow2);z-index:50;min-width:min(340px,92vw);max-width:92vw}
 .gorow{display:flex;align-items:center;gap:14px;justify-content:space-between}
 .gomsg{font-size:13px;color:var(--mut)}
 .gomsg b{color:var(--fg)}
@@ -422,10 +465,15 @@ max-height:34vh;overflow:auto}
 .checks.show{display:flex}
 .checks .ok{color:var(--ok)}
 .checks .bad{color:var(--bad)}
+@media(max-width:680px){
+ .gobar{width:92vw}
+ .gorow{flex-wrap:wrap;gap:8px}
+ .gomsg{width:100%}
+}
 
 """
 
-_JS = """
+_JS = uitheme.RESTART_JS + """
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 $$('.swi').forEach(sw=>sw.addEventListener('change',()=>{
  const card=sw.closest('.card'),kf=card.querySelector('.kfield');
@@ -479,18 +527,21 @@ $('#gobtn').addEventListener('click',async()=>{
  if(phase==='restart'){
   btn.disabled=true;msg.innerHTML='Restarting… this takes a few seconds.';
   let before;
-  try{before=await (await fetch('/api/settings/status.json',{cache:'no-store'})).json();
+  try{before=await bootStatus();
    await post('/api/settings/restart');}
   catch(e){msg.textContent='Restart failed: '+e.message+' Fix the settings and retry.';btn.disabled=false;return;}
   for(let i=0;i<60;i++){
    await new Promise(r=>setTimeout(r,2000));
-   try{const h=await fetch('/health/ready',{cache:'no-store'});
-    if(h.ok){const status=await (await fetch('/api/settings/status.json',{cache:'no-store'})).json();
-     if(status.boot_id!==before.boot_id&&!status.restart_pending){location.href='/';return;}}}catch(e){}
+   try{if(await restartApplied(before)){location.href='/';return;}}catch(e){}
   }
   msg.textContent='Restart was not confirmed. Check container logs and retry.';btn.disabled=false;return;
  }
  const body=collect();
+ if(!body.public_url){
+  $('#publicurl').focus();
+  msg.textContent='Enter the server address your player can reach.';
+  return;
+ }
  const bad=v=>msg.innerHTML='<span style="color:var(--bad)">'+v+'</span>';
  if(body.debrids.some(d=>!d.key))
   return bad('Paste the API key for each debrid you switched on.');
@@ -507,8 +558,7 @@ $('#gobtn').addEventListener('click',async()=>{
     'addon links appear.';}
   else{btn.disabled=false;
    msg.innerHTML='<span style="color:var(--bad)">Nothing playable yet — '+
-    'add a debrid, usenet indexers, a Jellyfin library, MediaFusion or '+
-    'another addon, then try again.</span>';}
+    'check your source details and the switches in Connect, then try again.</span>';}
  }catch(e){btn.disabled=false;
   msg.textContent='Could not save: '+e.message+'. Your entries are still here. Check the values and persistent storage, then retry; inspect container logs if it continues.';}
 });
@@ -519,7 +569,7 @@ $('#pubtest').addEventListener('click',async()=>{
  const btn=$('#pubtest'),out=$('#pubres');
  const url=$('#publicurl').value.trim();
  if(!url){out.className='result';out.textContent=
-  'Enter an address first, or leave it blank for home-network-only.';return;}
+  'Enter your LAN or HTTPS address first.';return;}
  btn.disabled=true;out.className='result';out.textContent='Calling it…';
  try{const r=await post('/api/settings/test/publicurl',
    {values:{ADDON_PUBLIC_URL:url}});
@@ -592,6 +642,9 @@ def render(*, active: str = "home") -> str:
     source_cards = "".join(_source_card(c) for c in SOURCE_CARDS)
     helper_cards = "".join(_source_card(c) for c in HELPER_CARDS)
     meta_cards = "".join(_source_card(c) for c in META_CARDS)
+    address = config.pending("ADDON_PUBLIC_URL")
+    if address == config.default("ADDON_PUBLIC_URL"):
+        address = ""
     body = f"""
 {uitheme.section("TORRENT LANES", "Debrid services")}
 <p class="blurb">Where most streams come from. Switch on any you have — one is
@@ -604,8 +657,8 @@ debrid.</p>
 <div class="cards">{source_cards}</div>
 
 {uitheme.section("AUTOMATION", "Usenet mount & automation")}
-<p class="blurb">Optional helpers. They don't provide streams on their own,
-but improve or extend the sources above.</p>
+<p class="blurb">InfiniDysk is required for Usenet indexers. The other
+helpers are optional.</p>
 <div class="cards">{helper_cards}</div>
 
 {uitheme.section("METADATA", "Metadata")}
@@ -613,23 +666,21 @@ but improve or extend the sources above.</p>
 episode handling.</p>
 <div class="cards">{meta_cards}</div>
 
-{uitheme.section("REMOTE", "Watch away from home")}
+{uitheme.section("INSTALL", "Player address")}
 <div class="cards">
  <div class="card">
   <div class="kfield">
-   <p class="cblurb">The address a player <em>outside your home</em> would use
-    to reach this server. Every setup is different — this is just however you
-    already reach it from the internet:</p>
+   <p class="cblurb">Enter the address your player and the Stream Picker container
+    can both reach. Every install link and playback URL uses this address.</p>
    <ul class="hintlist">
-    <li><b>Reverse proxy</b> (Caddy, Nginx, Traefik): your public HTTPS
-     hostname, e.g. <code>https://streams.example.com</code></li>
-    <li><b>Tunnel</b> (Cloudflare Tunnel, Tailscale Funnel): the URL the
-     tunnel hands you</li>
-    <li><b>Home network only:</b> leave this blank</li>
+    <li><b>At home</b> use this server’s LAN address and published port,
+     e.g. <code>http://192.168.1.50:8011</code>. On a TV, localhost points to the TV.</li>
+    <li><b>Away from home</b> use your reverse proxy or tunnel’s HTTPS address,
+     e.g. <code>https://streams.example.com</code>.</li>
    </ul>
-   <label class="flabel" for="publicurl">Public address (optional)</label>
+   <label class="flabel" for="publicurl">Server URL</label>
    <input type="url" id="publicurl" autocomplete="off" spellcheck="false"
-          placeholder="https://streams.example.com — or leave blank">
+          value="{html.escape(address)}" placeholder="http://192.168.1.50:8011" required>
    <div class="btnrow" style="margin-top:10px">
     <button type="button" class="btn ghost sm" id="pubtest">Test address</button>
     <span class="result" id="pubres"></span>
@@ -650,8 +701,8 @@ episode handling.</p>
    <input type="url" id="stbase" value="{STREMTHRU_PUBLIC}"></div>
  </div></details>
 
-<p class="later">Everything here — and more knobs besides — lives in
-<a href="/tune">Tune</a> too.</p>
+<p class="later">You can change services in <a href="/connect">Connect</a>
+and playback settings in <a href="/tune">Tune</a> at any time.</p>
 
 <div class="gobar">
  <div id="checks" class="checks"></div>
@@ -664,7 +715,9 @@ episode handling.</p>
         "<h1>Set up your streams</h1>"
         "<p class='sub'>Switch on the things you actually have and fill in "
         "their details — leave the rest off. Each one is tested before it's "
-        "saved, and it's all changeable later in Tune.</p></div>")
+        "saved. Enter your player address below. "
+        "<a href='https://github.com/arah91-bit/StreamPicker/wiki/Setup-guide' "
+        "target='_blank' rel='noopener noreferrer'>New here? See the illustrated guide</a>.</p></div>")
     return uitheme.shell(
         title="setup", name=ADDON_NAME, active=active,
         csrf=adminui.csrf_token(),

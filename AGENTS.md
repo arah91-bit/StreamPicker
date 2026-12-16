@@ -90,7 +90,8 @@ Rules that will bite you if ignored:
 - **Every value is a scalar** — a string, or a number/bool *written as a
   string*. Never a nested object or array. A list-shaped setting (see
   `EXTRA_ADDONS` below) is stored as a **JSON string**, not a JSON array.
-- **Only known keys are accepted.** An unknown key makes the whole file invalid.
+- **Submit known keys only.** The API rejects unknown keys. The boot loader
+  skips and preserves unknown entries already in the file.
   Check the name against `.env.reference`.
 - **Booleans** are `"1"`/`"0"` (the loader also accepts `true/false/yes/no/on/off`).
 - **Blank a key to revert it** to its `.env`/built-in default (just remove the
@@ -204,7 +205,7 @@ but you can set the finished URLs directly:
 If you want the wizard's minting logic instead of a hand-built URL, call
 `app.wizard.comet_url([("torbox", "<key>")])` /
 `app.wizard.stremthru_url([...])` — they encode Comet's padded-base64 and
-StremThru's urlsafe-unpadded dialects correctly.
+StremThru's URL-safe padded dialects correctly.
 
 **Usenet indexers** — `name|api-url|apikey`, `;`-separated (one per line in the
 UI becomes `;`-joined in storage):
@@ -228,7 +229,7 @@ Kitsu (+ Jikan as a best-effort secondary, `ANIME_JIKAN`). No keys required; it
 needs only outbound network. Set `ANIME_ENABLED=0` to fall back to plain
 filename `S×E` parsing.
 
-**Public address** (reverse proxy / tunnel / blank for LAN):
+**Player address** (HTTPS or the server’s LAN URL with its published port):
 `"ADDON_PUBLIC_URL": "https://streams.example.com"`.
 
 **Native Jellyfin library** — set `JELLYFIN_URL` to the internal API base the
@@ -267,7 +268,9 @@ quarantined):
 Also: numeric keys must parse as numbers **and stay within their own bounds**
 (e.g. `BUFFER_AHEAD_GB` ≤ 32) — see the units/ranges in `.env.reference`; URLs
 must be absolute `http(s)`; and at least one **stream source** (a debrid lane,
-`NZB_INDEXERS`, a complete native Jellyfin connection, `MEDIAFUSION_BASE_URL`,
+`NZB_INDEXERS` with `NZBDAV_URL`, `NZBDAV_USER` and `NZBDAV_PASS`, an active
+Easynews login with proxy playback, a complete native Jellyfin connection,
+`MEDIAFUSION_BASE_URL`,
 or `EXTRA_ADDONS`) should be set for the addon to return anything.
 
 ---
@@ -292,7 +295,10 @@ credentials, the same operations are:
 2. `POST /api/settings/save` with `{"values": {KEY: value, …}}` — validates and
    writes to `config.json`, encrypting sensitive fields first, and returns
    `{changed, restart_needed}`. Never log or echo the submitted secrets.
-3. `POST /api/settings/restart` — validates the pending config, then restarts.
+3. Record `boot_id` from `GET /api/settings/status.json`, then
+   `POST /api/settings/restart`. Wait for `/health/ready` to return 200 and a
+   successful status response with a changed `boot_id` and `restart_pending`
+   equal to `false`. Verify both the fast and `/slow/` manifest and stream paths.
 
 The dashboard is admin-authenticated and LAN-only by default, so this path is
 for an agent already trusted on that network.

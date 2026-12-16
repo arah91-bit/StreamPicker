@@ -73,9 +73,8 @@ SETTINGS = [
 
     dict(key="AUDIO_GATE", group="picking", type="bool", default="1",
          label="Audio-language gate",
-         desc="Demote releases whose only audio is neither English nor the "
-              "title's original language. Untagged and multi-audio releases "
-              "get the benefit of the doubt."),
+         desc="Skip releases with no English or original-language audio "
+              "when a mismatch is known. Keep uncertain matches eligible."),
     dict(key="DV_REJECT", group="picking", type="choice", default="bare",
          choices=[("off", "Allow all"),
                   ("bare", "Drop bare DV"),
@@ -137,9 +136,9 @@ SETTINGS = [
          default="Auto Stream", label="Addon name",
          desc="Shown in your player's addon list and on every stream row."),
     dict(key="ADDON_PUBLIC_URL", group="identity", type="text",
-         default="http://localhost:8011", label="Public base URL",
-         desc="Where players reach this addon from outside — used to build "
-              "proxy and notice URLs. Must be https and publicly routable."),
+         default="http://localhost:8011", label="Player address",
+         desc="Base URL that players and the container can reach. Use the "
+              "server’s LAN address at home or a public HTTPS URL away from home."),
     dict(key="DASHBOARD_LOCAL_ONLY", group="identity", type="bool",
          default="1", label="Restrict this dashboard to local/LAN",
          desc="Serve the dashboard only to loopback/LAN/Docker clients, never "
@@ -648,6 +647,11 @@ def _write(store: dict[str, str], touched: set[str] | frozenset = frozenset()
         raise
 
 
+# After startup os.environ contains the merged result. Keep the deployment
+# values for overridden settings so clearing one previews the next boot.
+_boot_seeds: dict[str, str] = {}
+
+
 def apply_env() -> int:
     """Overlay stored values onto os.environ. Must run before any app module
     bakes env into constants — main.py calls it above its own app imports.
@@ -669,6 +673,9 @@ def apply_env() -> int:
     # behave consistently in modules whose historic parsers accepted only
     # 0/false, and guarantees int/float consumers see the validated form.
     explicit = set(store) | {k for k in _SPECS if k in os.environ}
+    seeds = {key: pending_from({}, key) for key in store}
+    _boot_seeds.clear()
+    _boot_seeds.update(seeds)
     for key in explicit:
         os.environ[key] = effective[key]
     return len(store)
@@ -694,10 +701,7 @@ def default(key: str) -> str:
 
 def pending(key: str) -> str:
     """The value the NEXT start will use: store > env > code default."""
-    store = _read(quarantine=False)
-    if key in store:
-        return store[key]
-    return running(key)
+    return pending_from(_read(quarantine=False), key)
 
 
 def restart_pending() -> bool:
@@ -989,7 +993,7 @@ def _validate_effective(store: dict[str, str]) -> dict[str, str]:
     """Validate the complete config that the next process would import."""
     effective = {}
     for key, spec in _SPECS.items():
-        raw = store[key] if key in store else running(key)
+        raw = pending_from(store, key)
         norm = _normalize(spec, raw)
         effective[key] = raw.strip() if norm is None else norm
 
@@ -1109,7 +1113,7 @@ def save(values: dict[str, str]) -> dict:
 def pending_from(store: dict[str, str], key: str) -> str:
     if key in store:
         return store[key]
-    return running(key)
+    return _boot_seeds.get(key, running(key))
 
 
 def clear(keys: list[str]) -> dict:

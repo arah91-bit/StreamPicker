@@ -190,7 +190,8 @@ class MediaDetails:
     audio: list[str] = field(default_factory=list)   # normalized audio codecs
     video: str = ""                                  # normalized video codec
     secs: float = 0.0                                # declared duration
-    langs: list[str] = field(default_factory=list)   # audio-track languages
+    # Distinct audio languages, including "" if any track's language is unknown.
+    langs: list[str] = field(default_factory=list)
     transfer: str = ""                               # "pq" / "hlg" / ""
     # Subtitle-track languages ("" for an untagged track). None means the
     # track table was never read — no video stream parsed — which is NOT the
@@ -275,7 +276,7 @@ async def media_details_of(target: str | bytes,
         lang = _LANG3_TO_2.get(raw, raw if len(raw) == 2 else "")
         if kind == "subtitle":
             subs.append(lang)
-        elif lang and lang not in langs:
+        elif lang not in langs:
             langs.append(lang)
     # Only a parsed video stream proves the track table was read. Without one
     # an empty subtitle list would mean "never looked", not "none there".

@@ -3,25 +3,23 @@
 [![Test & publish image](https://github.com/arah91-bit/StreamPicker/actions/workflows/publish.yml/badge.svg)](https://github.com/arah91-bit/StreamPicker/actions/workflows/publish.yml)
 [![Image](https://img.shields.io/badge/ghcr.io-arah91--bit%2Fstreampicker-blue)](https://github.com/arah91-bit/StreamPicker/pkgs/container/streampicker)
 
-Races several debrid and direct-usenet sources for a title, verifies that the
-top result actually plays, and hands your player a high-quality, correct-audio
-stream first. Ships two addons from one container — a **fast** picker (answers
-in a couple of seconds) and a **best-quality** picker (waits for everything and
-ranks harder) — plus an optional on-disk read-ahead buffer that smooths over
-flaky sources mid-playback.
+Stream Picker searches your connected sources in parallel and checks that
+the top result plays. It uses video quality and audio languages to rank the
+matches. One container serves two addons. The **fast picker** aims to respond
+in a few seconds. The **best-quality picker** spends longer searching and
+verifying candidates within its time limit.
 
 **During playback**, the proxy serves cached bytes first and reserves HLS
 capacity for the player. With buffering enabled, long reads after a seek or
 restart can queue up to 64 MiB per reader to cover brief interruptions.
 A sustained slowdown can still exhaust the buffer.
 
-Everything is configured from a browser dashboard, so deploying is: set one
-secret, start the container, open the dashboard, plug in your services.
+**[New here? Follow the illustrated setup guide](https://github.com/arah91-bit/StreamPicker/wiki/Setup-guide)**
+for the Docker settings, dashboard walkthrough and player install links.
 
-> **New here / starting from scratch?** Read **[SETUP.md](SETUP.md)** — a
-> from-zero, step-by-step guide (for a human or an AI agent) covering what the
-> external pieces are, a minimal viable path, and how to verify it works. This
-> README is the quick reference once you know the shape of things.
+For automation, start with [AGENTS.md](AGENTS.md) and the
+[settings reference](.env.reference). [SETUP.md](SETUP.md) covers source
+choices, networking, troubleshooting and the API.
 
 ## Requirements
 
@@ -33,67 +31,52 @@ secret, start the container, open the dashboard, plug in your services.
 
 ## Quick start
 
-Two files are the whole install — no clone, no build; the image is pulled
-prebuilt from GitHub's registry (amd64 + arm64):
+For a **new standalone install**, paste this block into a Bash terminal with
+Docker Compose, curl and OpenSSL. It downloads the Compose file, creates a
+random addon secret and a separate encryption key, then starts the published
+amd64 or arm64 image. The block stops if the folder already exists.
 
 ```bash
-mkdir stream-picker && cd stream-picker
-curl -O https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/docker-compose.yml
-curl -o .env https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/.env.example
-install -d -m 700 secrets
-openssl rand -out secrets/stream-picker-config.key 32
-chmod 400 secrets/stream-picker-config.key
-
-# edit .env: set ADDON_SECRET (run: openssl rand -hex 24)
-#            set ADDON_PUBLIC_URL to how your devices reach this host
-docker compose up -d
+(
+  set -eu
+  umask 077
+  mkdir stream-picker
+  cd stream-picker
+  curl -fsSLO https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/docker-compose.yml
+  secret=$(openssl rand -hex 24)
+  printf 'ADDON_SECRET=%s\n' "$secret" > .env
+  mkdir secrets
+  openssl rand -out secrets/stream-picker-config.key 32
+  chmod 400 secrets/stream-picker-config.key
+  docker compose up -d
+)
 ```
 
-(Prefer building from source? Clone the repo, swap the compose file's `image:`
-line for `build: .`, and run `docker compose up -d --build`.)
+For a container manager, use the [point-and-click instructions](https://github.com/arah91-bit/StreamPicker/wiki/Setup-guide).
+You can finish all source and player configuration in your browser.
 
-Then open the dashboard in a browser — no secret in the URL, just the port,
-like any other self-hosted service's web UI:
+1. From your home network, open `http://<server-LAN-IP>:8011/`. Create an
+   administrator account with a password of at least 12 characters. Choose
+   **Continue to dashboard** and sign in.
+2. Turn on one source in **Set up your streams**. A debrid key, a Jellyfin
+   library or a compatible streaming addon can each work alone. Classic
+   Usenet needs both **Usenet indexers** and **InfiniDysk**.
+3. Under **Player address**, enter the server URL your player and the
+   container can reach, such as `http://192.168.1.50:8011`. Select
+   **Test address**, then **Set up my streams**. Review any failed checks
+   before choosing **Finish →**. The container restarts.
+4. In **Home → Add to Nuvio/Stremio**, copy the install link into your
+   player. Expand **Mobile & slow-picker variants** for the other links.
+   Each link includes your addon secret. Keep it private.
 
-```
-http://<host>:8011/
-```
+Use **Connect** for services, **Tune** for playback and **Health** for
+diagnostics. Revisit the wizard at `/setup`. For unattended enrollment,
+preseed `ADMIN_USERNAME` and `ADMIN_PASSWORD` before startup.
 
-On the first visit, the dashboard shows a one-time account-creation page. Choose
-your own username and a password of at least 12 characters. Later visits use
-that account through the browser's normal sign-in prompt. For unattended deployment, preseed
-`ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env` to skip enrollment.
-
-After signing in you land on the **guided setup** — a plain "do you have
-this?" checklist. Every kind of source, mount, automation and metadata
-provider is a card you switch on *only if you have it*; leave the rest off.
-Switch on a debrid account and it builds
-and live-tests the two torrent search lanes from just the API key — but a
-debrid isn't required: usenet indexers, a Jellyfin library, MediaFusion, or
-another Stremio addon can each stand alone as your source of streams. Optional
-helpers (InfiniDysk, Radarr/Sonarr, Jellyseerr) and metadata keys (TMDB, OMDb,
-TVDB) are on the same page. Everything you switch on is tested before it's
-saved (keys against the service itself; debrid lanes must actually return
-streams), then it restarts and hands you the install links. The
-**Watch away from home** card takes whatever public address your setup already
-uses — a reverse proxy (Caddy/Nginx/Traefik) hostname, a tunnel (Cloudflare
-Tunnel/Tailscale) URL, or nothing for home-network use. Revisitable any time
-at `/setup`.
-
-It's one site with three tabs you click between — **Overview**, **Settings**,
-**Source health**. On Settings, each service has a **Test** button that checks
-your URL/key or login before you save; hit **Save**, then **Restart addon** to
-apply. Settings live in `./data/config.json`; sensitive values saved through
-the dashboard are AES-256-GCM ciphertext rather than plaintext. They survive
-rebuilds with the install's separate encryption key.
-Everything the wizard offers — and the long-tail tuning knobs — can also be
-changed there.
-
-Prefer to configure it from files instead of the UI (for scripting, or to hand
-the job to an AI)? Every setting is equally reachable by editing `.env` or
-`data/config.json` — the same keys the dashboard writes. See
-[AGENTS.md](AGENTS.md) for the guide and [`.env.reference`](.env.reference) for
-the full annotated key list.
+Back up the installation’s `.env` and `data/`. Keep a secure separate backup
+of `secrets/stream-picker-config.key`. You need that same key to decrypt saved
+credentials after a restore. For later Compose commands, first enter the
+installation directory with `cd stream-picker`.
 
 The optional **Private Trackers** tab is an isolated home for local downloads:
 private releases never go to debrid, and draggable release preferences let you
@@ -114,9 +97,8 @@ peer is listed narrowly in `TRUSTED_PROXIES` (IP/CIDR); never trust
 
 ## Install in your player
 
-The *addon* (unlike the dashboard) is meant to be reached publicly, so it keeps
-an unguessable secret in its URL. Once at least one source is connected, add
-these in your player → Addons (swap in your public base and `ADDON_SECRET`):
+Use **Copy manifest URL** on Home. For automated installation, substitute
+your server address and `ADDON_SECRET` in the appropriate URL below.
 
 | What | URL |
 |------|-----|
@@ -133,10 +115,9 @@ so it won't double your API calls.
 There are two equivalent ways to set everything up — use whichever you prefer,
 or mix them.
 
-**From the dashboard** (`http://<host>:8011/settings`) — the whole configuration is
-here. Connect each upstream (with a live **Test** button), pick how streams are
-handled, and open **Advanced tuning** for the full set of timeouts, budgets,
-and thresholds (searchable). **Save**, then **Restart addon** to apply.
+**From the dashboard** at `http://<host>:8011/`, test each service under
+**Connect** and choose the stream path under **Tune**. Use **Save changes**
+or **Save sources**, then **Restart addon** to apply.
 Values land in `./data/config.json`; secret fields are encrypted there at rest
 and exports always redact them.
 
@@ -148,11 +129,12 @@ the ones you want into `.env` and `docker compose up -d`. You can also
 (secrets redacted) for backup or migration.
 
 Values in `.env` and values saved in the dashboard both feed the same settings;
-dashboard edits (in `config.json`) win, and both apply on restart.
+dashboard edits (in `config.json`) take precedence. Restart after a dashboard
+save. Run `docker compose up -d` to recreate the container after editing `.env`.
 
 ### Custom addons
 
-Beyond the built-in sources, the Settings page has a **Custom addons** panel:
+Beyond the built-in sources, **Connect** has a **Custom addons** panel:
 paste any player addon's manifest URL — AIOStreams, a usenet addon, a debrid
 catalog, anything that serves `/stream` — and it joins the same search. Its
 results are folded into one quality-ranked list with every other source, run

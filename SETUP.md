@@ -1,12 +1,8 @@
 # Setup guide — from nothing to watching something
 
-> **Never used Docker before?** You can still do this. Every command below is
-> copy-paste, and each one says what it does. You do not need to understand
-> Docker to get this working.
->
-> **Time:** about 15 minutes for the app itself, plus however long your chosen
-> source takes. **Hardest part:** picking a source and signing up for it — the
-> app is the easy bit.
+> **[New here? Open the setup guide with screenshots](https://github.com/arah91-bit/StreamPicker/wiki/Setup-guide).**
+> It covers a first install with a container manager or Docker Compose.
+> For unattended setup, see [AGENTS.md](AGENTS.md) and section 10 below.
 
 ---
 
@@ -73,41 +69,39 @@ docker compose version
 - **"command not found"** → install Docker Desktop (Windows/macOS) or Docker
   Engine (Linux) from docker.com, then run the command again.
 
-### Step 2 — Create a folder and download two files
+### Step 2 — Start a new standalone installation
 
-Nothing to build — the app is prebuilt. This makes a folder, downloads the two
-files it needs, and creates the key that encrypts your saved passwords:
-
-```bash
-mkdir stream-picker && cd stream-picker
-curl -O https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/docker-compose.yml
-curl -o .env https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/.env.example
-install -d -m 700 secrets
-openssl rand -out secrets/stream-picker-config.key 32
-chmod 400 secrets/stream-picker-config.key
-```
-
-> **Back up `secrets/stream-picker-config.key`** somewhere separate from the
-> `data` folder. It encrypts every password you'll type into the dashboard.
-> Lose it and those saved passwords can't be recovered (you'd just re-enter
-> them).
-
-**✅ Check:** `ls` should show `docker-compose.yml`, `.env`, and `secrets`.
-
-### Step 3 — Fill in two settings
-
-Open `.env` in any text editor. Only two lines matter right now:
-
-**`ADDON_SECRET`** — a random password that keeps your addon URLs private.
-Generate one and paste it in:
+Run this once in Bash with curl and OpenSSL installed. The block stops if
+the folder exists, generates the addon secret and the encryption key locally,
+then starts the container. Existing installations should keep their original
+secrets and data.
 
 ```bash
-openssl rand -hex 24
+(
+  set -eu
+  umask 077
+  mkdir stream-picker
+  cd stream-picker
+  curl -fsSLO https://raw.githubusercontent.com/arah91-bit/StreamPicker/main/docker-compose.yml
+  secret=$(openssl rand -hex 24)
+  printf 'ADDON_SECRET=%s\n' "$secret" > .env
+  mkdir secrets
+  openssl rand -out secrets/stream-picker-config.key 32
+  chmod 400 secrets/stream-picker-config.key
+  docker compose up -d
+)
 ```
 
-**`ADDON_PUBLIC_URL`** — how your player reaches this machine. For a first test
-on your home network, use this computer's LAN IP with port `8011`, e.g.
-`http://192.168.1.50:8011`.
+Run `cd stream-picker` and `docker compose ps`. Give the service a moment to
+become **healthy**. Back up `.env` and `data/`, and keep a separate secure
+backup of `secrets/stream-picker-config.key`. Losing it makes saved
+credentials unreadable.
+
+### Step 3 — Find the address your player will use
+
+Use the Docker host’s LAN IP with port `8011`, for example
+`http://192.168.1.50:8011`. Enter this in the wizard under **Player address**.
+For automation, the equivalent setting is `ADDON_PUBLIC_URL`.
 
 <details>
 <summary>How do I find my LAN IP?</summary>
@@ -120,32 +114,16 @@ ipconfig                            # Windows — use the IPv4 Address
 It starts with `192.168.`, `10.`, or `172.`. Not `127.0.0.1`.
 </details>
 
-*(Every other setting has a sensible default. The full annotated list is in
-`.env.reference` if you're curious.)*
+### Step 4 — Open the dashboard
 
-### Step 4 — Start it
+Open `http://<your-LAN-IP>:8011/` on your trusted home network. Create an
+administrator account with a password of at least 12 characters. Choose
+**Continue to dashboard** and sign in. You can revisit the wizard at `/setup`.
 
-```bash
-docker compose up -d
-```
-
-**✅ Check:** after ~15 seconds, `docker compose ps` shows **healthy**.
-
-### Step 5 — Open the dashboard
-
-In a browser **on the same network**, go to:
-
-```
-http://<your-LAN-IP>:8011/
-```
-
-There's no secret in this address — the dashboard is locked to your local
-network by default and is invisible from the internet.
-
-Create your administrator account, and you'll land on the **guided setup**: a
-plain "do you have this?" checklist. That's where Step 3 (your lane) happens —
-switch on only what you have, paste the details, and it live-tests each one
-before saving.
+Turn on one source from section 4. Enter the **Player address**, choose
+**Test address**, then **Set up my streams**. Check the results. When a
+source passes, choose **Finish →** to restart. You can also use **Connect**
+and **Tune** to configure services and the player address directly.
 
 ---
 
@@ -157,7 +135,7 @@ Do **only** the lane you picked in §2.
 
 1. Sign up for a debrid service and copy your **API key** from its website.
 2. In the guided setup, switch on the debrid card and paste the key.
-3. Press **Set up my streams**.
+3. Complete **Player address** and finish the checks in Step 4 above.
 
 That's it — the app builds and tests the search lanes for you from the key
 alone. No addon URLs to assemble.
@@ -169,11 +147,11 @@ alone. No addon URLs to assemble.
 > point, that's one.
 
 <details>
-<summary>Doing it manually instead (Settings → Connections)</summary>
+<summary>Doing it manually instead (Connect)</summary>
 
 Paste your **Comet** base URL into the Comet field — the URL that already
 embeds your debrid key, like `https://comet…/<long-config-string>`. Hit
-**Test** for a green dot, then **Save** and **Restart addon**.
+**Test** for a green dot, then **Save changes** and **Restart addon**.
 </details>
 
 ### Lane B · Usenet
@@ -189,7 +167,7 @@ buy and no mounting helper to run: you paste a username and password, and the
 app can search and play.
 
 1. Subscribe to a usenet provider that includes its own search.
-2. Dashboard → **Settings → Sources** → the **Easynews** block.
+2. Dashboard → **Connect → Sources** → the **Easynews** block.
 3. Type your **username** and **password**, press **Test** (it runs a real
    search and reports the hit count), then **Save sources** and restart.
 
@@ -217,7 +195,7 @@ place already:
    so the app can stream them.
 
 In the dashboard, switch on the usenet cards and fill in your indexers
-(`NZB_INDEXERS`) and the InfiniDysk address and login. Press **Test** on each.
+(`NZB_INDEXERS`) and the InfiniDysk address and login. Complete the wizard checks in Step 4 above.
 
 > **Set expectations:** usenet releases go missing over time. Roughly 40% of
 > results won't play — this is normal, and the app detects and skips them
@@ -251,8 +229,11 @@ Two things worth knowing before you use it, because they change what you see:
 
 ## 5. Add it to your player
 
-In your player (Stremio, or a compatible one like Nuvio/Vidi/Fusion), add these
-addon URLs. Swap in your base URL and the `ADDON_SECRET` from Step 3:
+On **Home**, find **Add to Nuvio/Stremio** and choose **Copy manifest URL**.
+Paste it into your player’s addon installation screen. Expand **Mobile &
+slow-picker variants** to install the best-quality or mobile versions too.
+Keep the links private. For automation, these are the URL patterns using the
+`ADDON_SECRET` generated in Step 2.
 
 | What | URL |
 |------|-----|
@@ -276,7 +257,7 @@ so there's no extra cost. Use "fast" when you want to start watching now, and
 2. Back in the dashboard, **Source health** starts filling in with real results
    and the **Overview** page starts counting what you've watched.
 
-**If you get no streams:** re-check the **Test** buttons in Settings and confirm
+**If you get no streams:** re-check the **Test** buttons in Connect and confirm
 your source account is active. See §8.
 
 **You're done.** Everything below is optional.
@@ -303,7 +284,7 @@ Add these from the dashboard whenever you feel like it — none are required.
 
 ### Choosing how bytes reach your player
 
-**Settings → Stream path**, pick one:
+**Tune → Stream path**, pick one:
 
 | Option | What you get |
 |---|---|
@@ -323,10 +304,10 @@ autostream.example.com {
 }
 ```
 
-Then set `ADDON_PUBLIC_URL=https://autostream.example.com` in `.env` and
-run `docker compose up -d` to recreate the container. The dashboard stays invisible from the internet — only the
-secret-gated addon URLs are reachable. A connected Jellyfin server does **not**
-need its own public address.
+Under **Tune → Addon identity**, set **Player address** to your HTTPS
+address. **Save changes**, **Restart addon** and copy the updated install
+links from Home. Keep the dashboard local and configure trusted proxy peers
+as described in [README.md](README.md). Jellyfin can stay on your LAN.
 
 ---
 
